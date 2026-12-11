@@ -214,6 +214,16 @@
 
 &i2c0 {
 	status = "okay";
+
+	en7571: lddla@70 {
+		compatible = "airoha,en7571";
+		reg = <0x70>;
+
+		nvmem-cells = <&bob_cal>;
+		nvmem-cell-names = "calibration";
+
+		#optical-frontend-cells = <0>;
+	};
 };
 
 &pcie0 {

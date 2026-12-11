@@ -52,6 +52,10 @@
 						reg = <0x8f100 0x6>;
 						#nvmem-cell-cells = <1>;
 					};
+
+					bob_cal: calibration@180000 {
+						reg = <0x180000 0xa0>;
+					};
 				};
 			};
 
