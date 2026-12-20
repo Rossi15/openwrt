@@ -235,7 +235,7 @@ define Device/tplink_xb432v-common
   UBINIZE_OPTS := -E 5
   DEVICE_PACKAGES := airoha-en7581-npu-firmware airoha-en8811h-firmware \
     kmod-mt7992-firmware kmod-phy-airoha-en8811h kmod-usb3 \
-    kmod-usb-ledtrig-usbport wpad-basic-mbedtls
+    kmod-usb-ledtrig-usbport wpad-basic-mbedtls xpon-agent
   SOC := an7551
 endef
 

@@ -178,6 +178,13 @@
 		};
 	};
 
+	pon_pins: pon-pins {
+		mux {
+			function = "pon";
+			groups = "pon";
+		};
+	};
+
 	gswp2_led0_pins: gswp2-led0-pins {
 		mux {
 			function = "phy2_led0";
@@ -195,7 +202,7 @@
 	wan-enable-hog {
 		gpio-hog;
 		gpios = <42 GPIO_ACTIVE_LOW>;
-		output-high;
+		output-low;
 		line-name = "wan-enable";
 	};
 };
@@ -214,6 +221,16 @@
 
 &i2c0 {
 	status = "okay";
+
+	pon_bob: bob@70 {
+		compatible = "airoha,en7571";
+		reg = <0x70>;
+
+		nvmem-cells = <&bob_cal>;
+		nvmem-cell-names = "calibration";
+
+		#optical-frontend-cells = <0>;
+	};
 };
 
 &pcie0 {
@@ -355,20 +372,25 @@
 	active-low;
 };
 
-&pon_pcs {
+&xpon_phy {
 	status = "okay";
+	airoha,rx-sd-inverted;
+
+	pinctrl-names = "default";
+	pinctrl-0 = <&pon_pins>;
+
+	tx-disable-gpios = <&en7581_pinctrl 38 GPIO_ACTIVE_HIGH>;
 };
 
-&gdm2 {
+&xpon {
 	status = "okay";
 
-	openwrt,netdev-name = "wan";
-
-	phy-handle = <&phy_wan_2g5>;
-	phy-mode = "2500base-x";
+	optical-frontends = <&pon_bob>;
 
 	nvmem-cells = <&base_mac 2>;
 	nvmem-cell-names = "mac-address";
+
+	openwrt,netdev-name = "fiber";
 };
 
 &eth_pcs {
