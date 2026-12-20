@@ -1,0 +1,58 @@
+From: Local AN7581 GPON Port
+Subject: [PATCH] net, bob, phy: wire xPON, BoB and xPON PHY into Kconfig/Makefile
+
+Add Kconfig and Makefile hooks for the standalone net/xpon, drivers/net/bob
+and drivers/phy/xpon subsystems carried in target/linux/airoha/files/.
+
+--- a/net/Kconfig
++++ b/net/Kconfig
+@@ -551,5 +551,7 @@
+ 	  KUnit tests covering core networking infra, such as sk_buff.
+ 
+ 	  If unsure, say N.
++
++source "net/xpon/Kconfig"
+ 
+ endif   # if NET
+--- a/net/Makefile
++++ b/net/Makefile
+@@ -80,3 +80,4 @@
+ obj-$(CONFIG_MCTP)		+= mctp/
+ obj-$(CONFIG_NET_HANDSHAKE)	+= handshake/
+ obj-$(CONFIG_NET_SHAPER)	+= shaper/
++obj-$(CONFIG_XPON)		+= xpon/
+--- a/drivers/net/Kconfig
++++ b/drivers/net/Kconfig
+@@ -646,5 +646,7 @@
+ 	help
+ 	  Drivers that call netdev_boot_setup_check() should select this
+ 	  symbol, everything else no longer needs it.
++
++source "drivers/net/bob/Kconfig"
+ 
+ endif # NETDEVICES
+--- a/drivers/net/Makefile
++++ b/drivers/net/Makefile
+@@ -90,3 +90,4 @@
+ obj-$(CONFIG_USB4_NET) += thunderbolt/
+ obj-$(CONFIG_NETDEVSIM) += netdevsim/
+ obj-$(CONFIG_NET_FAILOVER) += net_failover.o
++obj-$(CONFIG_BOB) += bob/
+--- a/drivers/phy/Kconfig
++++ b/drivers/phy/Kconfig
+@@ -143,5 +143,6 @@
+ source "drivers/phy/ti/Kconfig"
+ source "drivers/phy/intel/Kconfig"
+ source "drivers/phy/xilinx/Kconfig"
++source "drivers/phy/xpon/Kconfig"
+ 
+ endmenu
+--- a/drivers/phy/Makefile
++++ b/drivers/phy/Makefile
+@@ -43,4 +43,5 @@
+ 					   sunplus/	\
+ 					   tegra/	\
+ 					   ti/		\
+-					   xilinx/
++					   xilinx/	\
++					   xpon/

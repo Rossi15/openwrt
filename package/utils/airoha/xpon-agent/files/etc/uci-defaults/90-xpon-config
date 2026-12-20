@@ -1,0 +1,5 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Note: OpenWrt /etc/init.d/boot sources /etc/uci-defaults/* with /bin/sh,
+# so this wrapper must be POSIX sh and delegate to ucode.
+/usr/bin/ucode /usr/share/xpon/xpon-config-init.uc

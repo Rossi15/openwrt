@@ -1,0 +1,361 @@
+#!/usr/bin/ucode
+'use strict';
+
+/*
+ * Unified xPON setup and observation CLI client.
+ *
+ * Talks to xpon.agent over ubus only; kernel Generic Netlink access stays
+ * inside rpcd's native xpon.so module.
+ */
+
+import { connect } from 'ubus';
+
+const ubus = connect();
+let json_output = false;
+let device = -1;
+let netdev = '';
+
+function usage(exitcode) {
+	let text =
+		'usage: xponctl [--json] [--device ID] [--netdev NAME] COMMAND [ARGS...]\n\n' +
+		'General commands:\n' +
+		'  family                      Show Generic Netlink family version\n' +
+		'  devices                     List detected xPON devices\n' +
+		'  overview                    Full runtime overview (state, optical, VLANs, GEMs)\n' +
+		'  status                      Global PON link state and capabilities\n' +
+		'  hw                          Superframe, EqD, ToD, FEC and MAC/PHY counters\n' +
+		'  telemetry                   Optical & BoB DDMI readings\n' +
+		'  history                     Recent optical RX/TX and BoB temperature samples\n' +
+		'  crypto                      Global encryption status\n' +
+		'  ploam                       ITU-T PLOAM state machine status\n' +
+		'  tconts                      List provisioned T-CONTs\n' +
+		'  gems                        List provisioned GEM ports\n' +
+		'  rules                       List ANI/UNI offload rules\n' +
+		'  unis                        List Ethernet UNIs\n' +
+		'  endpoints                   List logical endpoints\n' +
+		'  mode-set MODE               Switch PON mode (gpon, xgspon, epon, xepon, ...)\n' +
+		'  re-register                 Restart PON activation and re-register with OLT\n' +
+		'  apply                       Apply /etc/config/xpon UCI configuration now\n\n' +
+		'Configuration:\n' +
+		'  config list                 List all kernel xPON config keys\n' +
+		'  config get KEY              Read a single config key\n' +
+		'  config set KEY VALUE        Write a single config key\n\n' +
+		'OMCI (ITU-T):\n' +
+		'  omci status                 Show OMCI engine status and counters\n' +
+		'  omci mib list               List live OMCI MIB objects\n' +
+		'  omci mib show CLASS ENTITY  Inspect one MIB object\n' +
+		'  omci mib set CLASS ENTITY MASK HEX_DATA\n' +
+		'  omci mib delete CLASS ENTITY\n' +
+		'  omci mib reset              Reset OMCI MIB to baseline\n' +
+		'  omci raw-tx HEX_PDU [PORT]\n\n' +
+		'EPON / OAM (IEEE):\n' +
+		'  epon status                 Show OAM status\n' +
+		'  epon links                  List EPON local links / LLIDs\n' +
+		'  epon link-set ID 0|1        Enable or disable local link registration\n' +
+		'  epon report-get ID QUEUE SET\n' +
+		'  epon report-set ID QUEUE SET SETS THRESHOLD_TQ\n' +
+		'  epon raw-tx HEX_FRAME [LINK_ID]\n';
+
+	if (exitcode)
+		warn(text);
+	else
+		print(text);
+	exit(exitcode);
+}
+
+function uint(value, max) {
+	if (value == null || !match(`${value}`, /^(0[xX][0-9a-fA-F]+|[0-9]+)$/))
+		return null;
+	let n = int(value, 0);
+	if (n == null || n < 0 || (max != null && n > max))
+		return null;
+	return n;
+}
+
+function target_args(extra) {
+	let a = {};
+	if (device >= 0)
+		a.device = device;
+	if (netdev != '')
+		a.netdev = netdev;
+	if (extra)
+		for (let k, v in extra)
+			a[k] = v;
+	return a;
+}
+
+function rpc(method, args) {
+	if (!ubus) {
+		warn('xponctl: failed to connect to ubus\n');
+		exit(1);
+	}
+	let reply = ubus.call('xpon.agent', method, args || {});
+	if (reply == null) {
+		warn(`xponctl: ubus call xpon.agent ${method} failed\n`);
+		exit(1);
+	}
+	if (reply.error != null) {
+		warn(`xponctl: ${reply.error}\n`);
+		exit(1);
+	}
+	return reply;
+}
+
+function print_kv(obj) {
+	for (let k, v in (obj || {})) {
+		if (type(v) == 'object' || type(v) == 'array')
+			continue;
+		printf('%-24s %s\n', replace(k, /_/g, '-'), v == null || `${v}` == '' ? '-' : `${v}`);
+	}
+}
+
+while (length(ARGV)) {
+	if (ARGV[0] == '--json') {
+		json_output = true;
+		shift(ARGV);
+	} else if (ARGV[0] == '--device') {
+		shift(ARGV);
+		if (!length(ARGV)) usage(2);
+		device = uint(shift(ARGV), 0xffffffff);
+		if (device == null) usage(2);
+	} else if (ARGV[0] == '--netdev') {
+		shift(ARGV);
+		if (!length(ARGV)) usage(2);
+		netdev = shift(ARGV);
+	} else if (ARGV[0] == '-h' || ARGV[0] == '--help') {
+		usage(0);
+	} else {
+		break;
+	}
+}
+
+if (!length(ARGV))
+	usage(2);
+
+let cmd = shift(ARGV);
+let result = null;
+let mode = 'json';
+
+switch (cmd) {
+case 'family':
+	if (length(ARGV)) usage(2);
+	result = rpc('family', {});
+	mode = 'kv:family';
+	break;
+
+case 'devices':
+	if (length(ARGV)) usage(2);
+	result = rpc('devices', {});
+	break;
+
+case 'overview':
+	if (length(ARGV)) usage(2);
+	result = rpc('overview', target_args());
+	break;
+
+case 'status':
+	if (length(ARGV)) usage(2);
+	result = rpc('status', target_args());
+	mode = 'kv:status';
+	break;
+
+case 'hw':
+	if (length(ARGV)) usage(2);
+	result = rpc('hw_status', target_args());
+	mode = 'kv:hw';
+	break;
+
+case 'telemetry':
+	if (length(ARGV)) usage(2);
+	result = rpc('telemetry', target_args());
+	mode = 'kv:telemetry';
+	break;
+
+case 'history':
+	if (length(ARGV)) usage(2);
+	result = rpc('telemetry_history', target_args());
+	break;
+
+case 'crypto':
+	if (length(ARGV)) usage(2);
+	result = rpc('crypto', target_args());
+	mode = 'kv:crypto';
+	break;
+
+case 'ploam':
+	if (length(ARGV)) usage(2);
+	result = rpc('ploam', target_args());
+	mode = 'kv:ploam';
+	break;
+
+case 'tconts':
+	if (length(ARGV)) usage(2);
+	result = rpc('tconts', target_args());
+	break;
+
+case 'gems':
+	if (length(ARGV)) usage(2);
+	result = rpc('gems', target_args());
+	break;
+
+case 'rules':
+	if (length(ARGV)) usage(2);
+	result = rpc('rules', target_args());
+	break;
+
+case 'unis':
+	if (length(ARGV)) usage(2);
+	result = rpc('unis', target_args());
+	break;
+
+case 'endpoints':
+	if (length(ARGV)) usage(2);
+	result = rpc('endpoints', target_args());
+	break;
+
+case 'mode-set':
+	if (length(ARGV) != 1) usage(2);
+	result = rpc('mode_set', target_args({ mode: shift(ARGV) }));
+	break;
+
+case 're-register':
+	if (length(ARGV)) usage(2);
+	result = rpc('re_register', target_args());
+	break;
+
+case 'apply':
+	if (length(ARGV)) usage(2);
+	result = rpc('apply', target_args());
+	break;
+
+case 'config': {
+	if (!length(ARGV)) usage(2);
+	let sub = shift(ARGV);
+	if (sub == 'list' && !length(ARGV)) {
+		result = rpc('config_list', target_args());
+		mode = 'config';
+	} else if (sub == 'get' && length(ARGV) == 1) {
+		result = rpc('config_get', target_args({ key: shift(ARGV) }));
+		mode = 'kv:config';
+	} else if (sub == 'set' && length(ARGV) == 2) {
+		let k = shift(ARGV), v = shift(ARGV);
+		result = rpc('config_set', target_args({ key: k, value: v }));
+	} else {
+		usage(2);
+	}
+	break;
+}
+
+case 'omci': {
+	if (!length(ARGV)) usage(2);
+	let sub = shift(ARGV);
+	if (sub == 'status' && !length(ARGV)) {
+		result = rpc('omci_status', target_args());
+		mode = 'kv:status';
+	} else if (sub == 'services' && !length(ARGV)) {
+		result = rpc('omci_services', target_args());
+		mode = 'json';
+	} else if (sub == 'sync-services') {
+		let dry = (length(ARGV) && ARGV[0] == '--dry-run');
+		result = rpc('sync_services', target_args({ dry_run: dry }));
+		mode = 'json';
+	} else if (sub == 'veip-scan') {
+		let do_apply = (length(ARGV) > 0 && ARGV[0] == '--apply');
+		result = rpc('veip_scan', target_args({ apply: do_apply }));
+		mode = 'json';
+	} else if (sub == 'mib') {
+		if (!length(ARGV)) usage(2);
+		let op = shift(ARGV);
+		if (op == 'list' && !length(ARGV)) {
+			result = rpc('omci_mib_list', target_args());
+			mode = 'mib';
+		} else if (op == 'show' && length(ARGV) == 2) {
+			let cid = uint(shift(ARGV), 0xffff), eid = uint(shift(ARGV), 0xffff);
+			if (cid == null || eid == null) usage(2);
+			result = rpc('omci_mib_get', target_args({ class_id: cid, entity_id: eid }));
+			mode = 'kv:object';
+		} else if (op == 'set' && length(ARGV) == 4) {
+			let cid = uint(shift(ARGV), 0xffff), eid = uint(shift(ARGV), 0xffff);
+			let mask = uint(shift(ARGV), 0xffff), data = shift(ARGV);
+			if (cid == null || eid == null || mask == null) usage(2);
+			result = rpc('omci_mib_set', target_args({ class_id: cid, entity_id: eid, attr_mask: mask, data }));
+		} else if (op == 'delete' && length(ARGV) == 2) {
+			let cid = uint(shift(ARGV), 0xffff), eid = uint(shift(ARGV), 0xffff);
+			if (cid == null || eid == null) usage(2);
+			result = rpc('omci_mib_delete', target_args({ class_id: cid, entity_id: eid }));
+		} else if (op == 'reset' && !length(ARGV)) {
+			result = rpc('omci_mib_reset', target_args());
+		} else {
+			usage(2);
+		}
+	} else if (sub == 'raw-tx' && (length(ARGV) == 1 || length(ARGV) == 2)) {
+		let pdu = shift(ARGV);
+		let port_id = length(ARGV) ? uint(shift(ARGV), 0xffff) : 0;
+		if (port_id == null) usage(2);
+		result = rpc('omci_raw_tx', target_args({ pdu, port_id }));
+	} else {
+		usage(2);
+	}
+	break;
+}
+
+case 'epon': {
+	if (!length(ARGV)) usage(2);
+	let sub = shift(ARGV);
+	if (sub == 'status' && !length(ARGV)) {
+		result = rpc('oam_status', target_args());
+		mode = 'kv:status';
+	} else if (sub == 'links' && !length(ARGV)) {
+		result = rpc('links', target_args());
+	} else if (sub == 'link-set' && length(ARGV) == 2) {
+		let id = uint(shift(ARGV), 0xffffffff), enabled = uint(shift(ARGV), 1);
+		if (id == null || enabled == null) usage(2);
+		result = rpc('link_set', target_args({ id, enabled }));
+	} else if (sub == 'report-get' && length(ARGV) == 3) {
+		let id = uint(shift(ARGV), 0xffffffff), queue = uint(shift(ARGV), 255), set = uint(shift(ARGV), 255);
+		if (id == null || queue == null || set == null) usage(2);
+		result = rpc('report_get', target_args({ id, queue, set }));
+		mode = 'kv:report';
+	} else if (sub == 'report-set' && length(ARGV) == 5) {
+		let id = uint(shift(ARGV), 0xffffffff), queue = uint(shift(ARGV), 255);
+		let set = uint(shift(ARGV), 255), sets = uint(shift(ARGV), 255), threshold_tq = uint(shift(ARGV), 0xffffffff);
+		if (id == null || queue == null || set == null || sets == null || threshold_tq == null) usage(2);
+		result = rpc('report_set', target_args({ id, queue, set, sets, threshold_tq }));
+	} else if (sub == 'raw-tx' && (length(ARGV) == 1 || length(ARGV) == 2)) {
+		let frame = shift(ARGV);
+		let link_id = length(ARGV) ? uint(shift(ARGV), 0xffffffff) : 0;
+		if (link_id == null) usage(2);
+		result = rpc('oam_raw_tx', target_args({ frame, link_id }));
+	} else {
+		usage(2);
+	}
+	break;
+}
+
+default:
+	usage(2);
+}
+
+if (json_output || mode == 'json') {
+	printf('%J\n', result);
+	exit(0);
+}
+
+if (mode == 'config') {
+	printf('%-22s %-20s %-14s\n', 'key', 'value', 'source');
+	for (let item in (result.details || []))
+		printf('%-22s %-20s %-14s\n', item.name || item.key,
+		       item.value == null || `${item.value}` == '' ? '-' : `${item.value}`,
+		       item.source_name || '-');
+} else if (mode == 'mib') {
+	printf('%-6s %-8s %-26s %-8s %s\n', 'class', 'entity', 'name', 'mask', 'data');
+	for (let item in (result.objects || []))
+		printf('%-6d 0x%04x   %-26s 0x%04x   %s\n',
+		       item.class_id, item.entity_id, item.name || '-',
+		       item.attr_mask || 0, item.data || '');
+} else if (substr(mode, 0, 3) == 'kv:') {
+	let field = substr(mode, 3);
+	print_kv(result[field] || result);
+} else {
+	printf('%J\n', result);
+}

@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config XPON_PHY_AIROHA
+	tristate "Airoha digital xPON PHY backend (AN7581)"
+	depends on XPON_PHY
+	depends on ARCH_AIROHA || COMPILE_TEST
+	depends on OF && MFD_SYSCON
+	help
+	  Shared Airoha digital xPON PHY backend for AN7581 GPON/EPON/XGS-PON/XEPON
+	  using the vendor-neutral xPON PHY subsystem.
+
+if XPON_PHY_AIROHA
+
+config XPON_PHY_AIROHA_AN758X
+	tristate
+
+config XPON_PHY_AIROHA_AN7581
+	tristate "Airoha AN7581 GPON/EPON/XGS-PON/XEPON PHY"
+	select XPON_PHY_AIROHA_AN758X
+	default y
+	depends on ARCH_AIROHA || COMPILE_TEST
+
+endif # XPON_PHY_AIROHA

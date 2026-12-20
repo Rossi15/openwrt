@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+menu "BOSA-on-Board (BoB) optical frontend support"
+
+config BOB
+	tristate "BOSA-on-Board (BoB) core subsystem"
+	help
+	  Generic provider/consumer framework for soldered BOSA-on-Board (BoB)
+	  optical frontends such as burst-mode laser-diode drivers, limiting
+	  amplifiers and APD controllers used by PON devices.
+
+if BOB
+
+config BOB_HWMON
+	bool "Expose BoB optical telemetry through hwmon"
+	depends on HWMON
+	default y
+	help
+	  Export normalized temperature, supply voltage, laser bias current
+	  and Tx/Rx optical power measurements through hwmon.
+
+config BOB_CALIB
+	tristate
+	select FW_LOADER
+	help
+	  Shared NVMEM and firmware calibration loader for BoB drivers.
+
+source "drivers/net/bob/airoha/Kconfig"
+
+endif # BOB
+
+endmenu

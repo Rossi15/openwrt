@@ -1,0 +1,20 @@
+From: Local AN7581 GPON Port
+Subject: [PATCH] pinctrl: airoha: an7581: allow gpio38 to be used as tx-disable GPIO
+
+In OpenWrt 6.18 pinctrl-airoha uses .strict = true, which prevents
+airoha-an7581-xpon-phy from claiming gpio38 (pin 51) as tx-disable-gpios
+when it also enables the "pon" mux group (pins 49-54). Removing pin 51
+from pon_pins[] keeps REG_GPIO_PON_MODE configured by the "pon" group
+while allowing tx-disable-gpios to drive gpio38 low.
+
+--- a/drivers/pinctrl/airoha/pinctrl-an7581.c
++++ b/drivers/pinctrl/airoha/pinctrl-an7581.c
+@@ -376,7 +376,7 @@ static struct pinctrl_pin_desc pinctrl_pins[] = {
+ 	PINCTRL_PIN(62, "pcie_reset2"),
+ };
+ 
+-static const int pon_pins[] = { 49, 50, 51, 52, 53, 54 };
++static const int pon_pins[] = { 49, 50, 52, 53, 54 };
+ static const int pon_tod_1pps_pins[] = { 46 };
+ static const int gsw_tod_1pps_pins[] = { 46 };
+ static const int sipo_pins[] = { 16, 17 };

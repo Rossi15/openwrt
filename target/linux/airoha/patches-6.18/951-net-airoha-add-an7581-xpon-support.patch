@@ -1,0 +1,1872 @@
+From: Local AN7581 GPON Port
+Subject: [PATCH] net: airoha: add minimal AN7581 xPON (GPON/EPON) GDM2 hooks
+
+Wire the AN7581 xPON MAC, OMCI/OAM transport, VLAN classification/rewrite
+(including downstream RX VLAN rule application fix 0001) and GDM2 datapath
+hooks into OpenWrt 6.18.68 airoha_eth without EcoNet MIPS, EN7523, xDSL,
+airoha_tso, or PPE v1 changes.
+
+--- a/drivers/net/ethernet/airoha/Kconfig
++++ b/drivers/net/ethernet/airoha/Kconfig
+@@ -32,4 +32,20 @@
+ 	help
+ 	  Enable Airoha flowtable statistic counters.
+ 
++config AIROHA_XPON
++	bool "Airoha AN7581 xPON MAC support"
++	depends on NET_AIROHA != n
++	depends on OF
++	depends on MFD_SYSCON
++	depends on PTP_1588_CLOCK_OPTIONAL
++	select XPON_PHY
++	select XPON_PHY_AIROHA
++	select XPON
++	select XPON_OMCI
++	select XPON_OAM
++	imply BOB
++	help
++	  Enable GPON/EPON xPON MAC, OMCI/OAM transport and GDM2 datapath
++	  support for Airoha AN7581 SoCs.
++
+ endif #NET_VENDOR_AIROHA
+--- a/drivers/net/ethernet/airoha/Makefile
++++ b/drivers/net/ethernet/airoha/Makefile
+@@ -5,5 +5,6 @@
+ 
+ obj-$(CONFIG_NET_AIROHA) += airoha-eth.o
+ airoha-eth-y := airoha_eth.o airoha_ppe.o
++airoha-eth-$(CONFIG_AIROHA_XPON) += airoha_eth_xpon.o airoha_xpon.o airoha_xpon_service.o
+ airoha-eth-$(CONFIG_DEBUG_FS) += airoha_ppe_debugfs.o
+ obj-$(CONFIG_NET_AIROHA_NPU) += airoha_npu.o
+--- a/drivers/net/ethernet/airoha/airoha_regs.h
++++ b/drivers/net/ethernet/airoha/airoha_regs.h
+@@ -169,9 +169,33 @@
+ #define REG_GDM_CHN_RLS(_n)		(GDM_BASE(_n) + 0x20)
+ #define MBI_RX_AGE_SEL_MASK		GENMASK(26, 25)
+ #define MBI_TX_AGE_SEL_MASK		GENMASK(18, 17)
++#define GDM_CHANNEL_RETIRE_CHANNEL_MASK	GENMASK(8, 4)
++#define GDM_CHANNEL_RETIRE_DONE		BIT(1)
++#define GDM_CHANNEL_RETIRE_RELEASE	BIT(0)
++#define GDM2_RLS_MODE_MASK		BIT(1)
+ 
+ #define REG_GDM_TXCHN_EN(_n)		(GDM_BASE(_n) + 0x24)
+ #define REG_GDM_RXCHN_EN(_n)		(GDM_BASE(_n) + 0x28)
++#define REG_CDM_HWF_CHN_EN(_n)		(CDM_BASE(_n) + 0x0c)
++#define REG_GDM_TX_CHN_VLD(_n)		(GDM_BASE(_n) + 0x70)
++
++#define GDM_DROP_OVERSIZE_MASK		BIT(25)
++#define GDM_DROP_RUNT_MASK		BIT(24)
++
++#define EN7523_GDM2_EPON_TX_CHN_MASK	(GENMASK(7, 0) | GENMASK(23, 16))
++#define EN7523_GDM2_EPON_RX_CHN_MASK	GENMASK(7, 0)
++#define EN7523_CDM2_EPON_HWF_CHN_MASK	GENMASK(7, 0)
++
++#define REG_PSE_FQFC_STA1		(PSE_BASE + 0x10)
++#define REG_PSE_FQFC_STA2		(PSE_BASE + 0x14)
++
++#define REG_EN751221_PSE_BUF_USAGE_CFG	0x0090
++#define REG_PSE_BUF_USAGE_CFG1		0x10d0
++#define EN751221_PSE_BUF_CTRL_EN	BIT(31)
++#define PSE_BUF_CHAN_THR_MASK		GENMASK(26, 16)
++#define EN751221_PSE_BUF_CHAN_THR_MASK	GENMASK(23, 16)
++#define PSE_BUF_TOTAL_THR_MASK		GENMASK(10, 0)
++#define EN751221_PSE_BUF_TOTAL_THR_MASK	GENMASK(7, 0)
+ 
+ #define REG_FE_CPORT_CFG		(GDM1_BASE + 0x40)
+ #define FE_CPORT_PAD			BIT(26)
+@@ -903,6 +927,14 @@
+ 
+ /* RX MSG0 */
+ #define QDMA_ETH_RXMSG_SPTAG		GENMASK(21, 14)
++#define EN7523_QDMA_DESC_LEN_MASK	GENMASK(15, 0)
++#define EN7523_QDMA_ETH_RXMSG_CHAN_MASK	GENMASK(7, 3)
++#define EN7523_QDMA_ETH_RXMSG_OAM_MASK	BIT(8)
++#define EN7523_QDMA_ETH_RXMSG_CRC_ERR_MASK	BIT(11)
++#define EN7523_QDMA_ETH_RXMSG_RUNT_MASK	BIT(12)
++#define EN7523_QDMA_ETH_RXMSG_LONG_MASK	BIT(13)
++#define EN7523_QDMA_ETH_RXMSG_GEM_MASK	GENMASK(29, 14)
++#define EN7523_QDMA_ETH_RXMSG_NO_MIC_MASK	BIT(30)
+ /* RX MSG1 */
+ #define QDMA_ETH_RXMSG_DEI_MASK		BIT(31)
+ #define QDMA_ETH_RXMSG_IP6_MASK		BIT(30)
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -15,6 +15,7 @@
+ #include <linux/reset.h>
+ #include <linux/soc/airoha/airoha_offload.h>
+ #include <net/dsa.h>
++#include <net/xpon.h>
+ 
+ #define AIROHA_MAX_NUM_GDM_PORTS	4
+ #define AIROHA_MAX_NUM_GDM_DEVS		2
+@@ -57,6 +58,36 @@
+ 	(NETIF_F_IP_CSUM | NETIF_F_RXCSUM |	\
+ 	 NETIF_F_TSO6 | NETIF_F_IPV6_CSUM |	\
+ 	 NETIF_F_SG | NETIF_F_TSO | NETIF_F_HW_TC)
++
++#define EN751221_GPON_RX_CHN_MASK		GENMASK(1, 0)
++#define EN751221_EPON_RX_CHN_MASK		GENMASK(7, 0)
++#define EN751221_EPON_TX_CHN_MASK		(GENMASK(7, 0) | GENMASK(23, 16))
++#define EN751221_EPON_HWF_CHN_MASK		GENMASK(7, 0)
++
++#define GDM2_RETIRE_TX_CHN_MASK			GENMASK(15, 0)
++#define GDM2_RETIRE_TIMEOUT_MS			10
++#define ECONET_GLOBAL_CFG_UMAC_LOOPBACK		BIT(17)
++
++#define EN7523_GPON_MAX_FRAME_LEN		2000
++#define EN7523_GPON_PSE_BUF_INIT_CHAN_THR	4
++#define EN7523_GPON_PSE_BUF_INIT_TOTAL_THR	0xe0
++#define EN7523_GPON_PSE_BUF_FEW_CHAN_THR	0x20
++#define EN7523_GPON_PSE_BUF_MANY_CHAN_THR	0x08
++#define EN7523_GPON_PSE_BUF_CHAN_OVERHEAD	0x10
++#define EN7523_GPON_PSE_BUF_FEW_CHAN_MAX	8
++#define EN7523_GPON_DBA_RATE_KBPS		0xa00000
++#define EN7523_GPON_DBA_CBS_BYTES		0x8000
++#define EN7523_GPON_DBA_PBS_BYTES		0xffff
++
++#define AIROHA_XPON_MAX_SERVICES		256
++#define AIROHA_XPON_SVC_MAX_COOKIES		8
++
++#define AIROHA_XPON_TX_OFFLOAD_FEATURES		(NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM | \
++						 NETIF_F_SG | NETIF_F_TSO | NETIF_F_TSO6)
++
++#define AIROHA_XPON_OAM_RX_F_MIC_PRESENT	BIT(0)
++#define AIROHA_XPON_OAM_RX_F_MIC_VALID		BIT(1)
++#define AIROHA_XPON_OAM_RX_F_CRC_ERROR		BIT(2)
+ 
+ #define PSE_RSV_PAGES			128
+ #define PSE_QUEUE_RSV_PAGES		64
+@@ -590,8 +621,132 @@
+ enum airoha_dev_flags {
+ 	AIROHA_DEV_F_WAN,
+ 	AIROHA_DEV_F_TX_QOS,
++	AIROHA_DEV_F_XPON_MANAGED,
++};
++
++enum airoha_gdm_mode {
++	AIROHA_GDM_MODE_ETHERNET = 1,
++	AIROHA_GDM_MODE_XPON,
++};
++
++enum {
++	XPON_VLAN_SINGLE_TAG = 0,
++	XPON_VLAN_DOUBLE_TAG = 1,
++	XPON_VLAN_UNTAGGED = 2,
++};
++
++struct xpon_vlan_rule {
++	__be16 tpid;
++	__be16 new_tpid;
++	u16 tci;
++	u16 tci_mask;
++	u16 new_tci;
++	u16 new_tci_mask;
++	__be16 inner_tpid;
++	u16 inner_tci;
++	u16 inner_tci_mask;
++	u8 tag_mode;
++	bool drop;
++};
++
++struct xpon_vlan_config {
++	u32 cookie;
++	u16 port_id;
++	u16 wire_id;
++	u16 priority;
++	struct xpon_vlan_rule upstream;
++	struct xpon_vlan_rule downstream;
++	bool downstream_valid;
++};
++
++struct airoha_xpon_oam_handler {
++	bool (*rx)(void *priv, struct sk_buff *skb, u8 channel, u16 gem_port_id,
++		   u32 flags);
++	void *priv;
++};
++
++struct airoha_xpon_link_ops {
++	int (*start)(void *priv);
++	void (*stop)(void *priv);
++	void (*mac_irq)(void *priv);
++	bool (*data_rx)(void *priv, struct sk_buff *skb, u8 channel,
++			u16 wire_id);
++};
++
++struct airoha_xpon_link_state {
++	enum xpon_tech mode;
++	bool valid;
++	bool link;
++	u32 speed;
++	u8 duplex;
++	u8 autoneg;
++	u8 port;
++	u64 rx_line_rate_bps;
++	u64 tx_line_rate_bps;
++};
++
++struct airoha_xpon_service_cfg {
++	u32 cookie;
++	u16 gem_port_id;
++	u16 vlan_id;
++	u8 tcont;
++	u8 queue;
++	u8 pcp;
++	bool vlan_valid;
++	bool pcp_valid;
++	bool default_service;
++	bool valid;
++	u16 tag_tci;
++	bool tag_untagged;
++	bool strip_downstream;
++};
++
++struct airoha_xpon_service_table {
++	struct airoha_xpon_service_cfg rules[AIROHA_XPON_MAX_SERVICES];
++	u32 cookies[AIROHA_XPON_MAX_SERVICES][AIROHA_XPON_SVC_MAX_COOKIES];
++	u8 ncookies[AIROHA_XPON_MAX_SERVICES];
+ };
+ 
++struct airoha_xpon_vlan_table {
++	struct xpon_vlan_config rules[AIROHA_XPON_MAX_SERVICES];
++	u16 count;
++};
++
++struct airoha_xpon_vlan_undo {
++	struct xpon_vlan_rule rule;
++	__be16 protocol;
++	__wsum csum;
++	u8 ip_summed;
++	bool accelerated;
++};
++
++struct airoha_xpon_vlan_packet {
++	__be16 tpid[2];
++	u16 tci[2];
++	u8 tags;
++};
++
++struct airoha_xpon_tx_info {
++	u16 gem_port_id;
++	u8 tcont;
++	u8 queue;
++	u8 mic_idx;
++	bool oam;
++	u16 tag_tci;
++	bool tag;
++};
++
++static inline bool airoha_xpon_mode_is_itu(enum xpon_tech mode)
++{
++	return mode == XPON_TECH_GPON || mode == XPON_TECH_XGPON ||
++	       mode == XPON_TECH_XGSPON || mode == XPON_TECH_NGPON2;
++}
++
++static inline bool airoha_xpon_mode_is_ieee(enum xpon_tech mode)
++{
++	return mode == XPON_TECH_EPON || mode == XPON_TECH_XEPON;
++}
++
+ struct airoha_gdm_dev {
+ 	struct airoha_qdma __rcu *qdma;
+ 	struct airoha_gdm_port *port;
+@@ -605,6 +760,8 @@
+ 
+ 	unsigned long flags;
+ 	int nbq;
++	enum airoha_gdm_mode mode;
++	u8 fport;
+ 
+ 	struct airoha_hw_stats stats;
+ 
+@@ -615,8 +772,40 @@
+ 
+ 	struct phylink *phylink;
+ 	struct phylink_config phylink_config;
++	bool phylink_started;
++
++	struct airoha_xpon_oam_handler __rcu *xpon_oam;
++	atomic64_t xpon_oam_rx_packets;
++	atomic64_t xpon_oam_rx_bytes;
++	atomic64_t xpon_oam_rx_delivered;
++	atomic64_t xpon_oam_rx_dropped;
++	atomic64_t xpon_oam_rx_no_handler;
++
++	struct mutex xpon_lock;
++	struct xpon_netdev_link *xpon_netlink;
++	irq_handler_t xpon_mac_irq;
++	void *xpon_mac_irq_priv;
++	enum xpon_tech xpon_mac_irq_mode;
++	const struct airoha_xpon_link_ops *xpon_ops;
++	void *xpon_priv;
++	enum xpon_tech xpon_mode;
++	spinlock_t xpon_txq_lock;
++	u32 xpon_txq_disabled[8];
++	bool xpon_tx_stopped;
++	bool xpon_started;
++	bool xpon_control_started;
++	spinlock_t xpon_state_lock;
++	struct airoha_xpon_link_state xpon_link;
++
++	spinlock_t xpon_service_lock;
++	struct airoha_xpon_service_table xpon_services;
++	struct airoha_xpon_vlan_table xpon_vlans;
++	u16 xpon_tag_tci;
++	u16 xpon_strip_vid;
+ };
+ 
++struct airoha_gdm_dev *airoha_gdm_from_netdev(struct net_device *netdev);
++
+ struct airoha_gdm_port {
+ 	struct airoha_gdm_dev *devs[AIROHA_MAX_NUM_GDM_DEVS];
+ 	int id;
+@@ -649,11 +838,24 @@
+ 	struct dentry *debugfs_dir;
+ };
+ 
++enum etx_fport {
++	ETX_FPORT_QDMA0_CPU = 0,
++	ETX_FPORT_GDM1 = 1,
++	ETX_FPORT_GDM2 = 2,
++	ETX_FPORT_QDMA0_HWF = 3,
++	ETX_FPORT_PPE = 4,
++	ETX_FPORT_QDMA1_CPU = 5,
++	ETX_FPORT_QDMA1_HWF = 6,
++	ETX_FPORT_DROP = 7,
++};
++
+ struct airoha_eth_soc_data {
+-	u16 version;
++	u32 version;
+ 	const char * const *xsi_rsts_names;
+ 	int num_xsi_rsts;
+ 	int num_ppe;
++	int rx_ring;
++	bool gpon_metadata;
+ 	struct {
+ 		int (*get_sport)(struct airoha_gdm_port *port, int nbq);
+ 		u32 (*get_vip_port)(struct airoha_gdm_port *port, int nbq);
+@@ -662,6 +864,8 @@
+ 	} ops;
+ };
+ 
++struct airoha_xpon;
++
+ struct airoha_eth {
+ 	struct device *dev;
+ 
+@@ -682,6 +886,8 @@
+ 
+ 	struct airoha_qdma qdma[AIROHA_MAX_NUM_QDMA];
+ 	struct airoha_gdm_port *ports[AIROHA_MAX_NUM_GDM_PORTS];
++	struct airoha_xpon *xpon;
++	bool channel_retire;
+ };
+ 
+ u32 airoha_rr(void __iomem *base, u32 offset);
+@@ -732,8 +938,57 @@
+ static inline bool airoha_is_7583(struct airoha_eth *eth)
+ {
+ 	return eth->soc->version == 0x7583;
++}
++
++static inline bool airoha_is_751221(struct airoha_eth *eth)
++{
++	return false;
++}
++
++static inline bool airoha_is_751627(struct airoha_eth *eth)
++{
++	return false;
++}
++
++static inline bool airoha_is_7528(struct airoha_eth *eth)
++{
++	return false;
++}
++
++static inline bool airoha_is_7580(struct airoha_eth *eth)
++{
++	return false;
+ }
+ 
++static inline bool airoha_is_7523(struct airoha_eth *eth)
++{
++	return false;
++}
++
++static inline bool airoha_is_7552(struct airoha_eth *eth)
++{
++	return false;
++}
++
++static inline bool airoha_is_econet(struct airoha_eth *eth)
++{
++	return false;
++}
++
++static inline bool airoha_shared_irq(struct airoha_eth *eth)
++{
++	return false;
++}
++
++#define __AIROHA_PARENS ()
++#define __AIROHA_EXPAND(...)		__AIROHA_EXPAND2(__AIROHA_EXPAND2(__AIROHA_EXPAND2(__VA_ARGS__)))
++#define __AIROHA_EXPAND2(...)		__AIROHA_EXPAND1(__AIROHA_EXPAND1(__AIROHA_EXPAND1(__VA_ARGS__)))
++#define __AIROHA_EXPAND1(...)		__VA_ARGS__
++#define __AIROHA_IS_STEP(_eth, _a, ...)	airoha_is_##_a(_eth) __VA_OPT__(|| __AIROHA_IS_NEXT __AIROHA_PARENS (_eth, __VA_ARGS__))
++#define __AIROHA_IS_NEXT()		__AIROHA_IS_STEP
++
++#define airoha_is(_eth, ...)		(__AIROHA_EXPAND(__AIROHA_IS_STEP((_eth), __VA_ARGS__)))
++
+ static inline bool airoha_qdma_is_lro_queue(struct airoha_queue *q)
+ {
+ 	struct airoha_qdma *qdma = q->qdma;
+@@ -749,7 +1004,198 @@
+ int airoha_get_fe_port(struct airoha_gdm_dev *dev);
+ bool airoha_is_valid_gdm_dev(struct airoha_eth *eth,
+ 			     struct airoha_gdm_dev *dev);
++void airoha_set_gdm_port_fwd_cfg(struct airoha_eth *eth, u32 addr, u32 val);
++int airoha_set_vip_for_gdm_port(struct airoha_gdm_dev *dev, bool enable);
++void airoha_qdma_start(struct airoha_qdma *qdma);
++void airoha_qdma_stop(struct airoha_qdma *qdma);
++int airoha_qdma_mips_set_xpon_irq(struct airoha_qdma *qdma,
++				  enum xpon_tech mode, bool enable);
++int airoha_qdma_set_gpon_dba_report(struct net_device *netdev,
++				    int channel, bool enable);
++int airoha_qdma_xmit_xpon_oam(struct net_device *netdev, struct sk_buff *skb,
++			      u8 channel, u16 gem_port_id);
++netdev_tx_t airoha_eth_xmit_xpon_data(struct net_device *dev,
++				      struct sk_buff *skb, u8 channel,
++				      u16 gem_port_id, u8 queue);
++int airoha_eth_register_xpon_mac_irq(struct net_device *netdev,
++				     irq_handler_t fn, void *priv);
++int airoha_gdm_xpon_start(struct airoha_gdm_dev *dev);
++void airoha_gdm_xpon_stop(struct airoha_gdm_dev *dev);
++void airoha_ppe_xpon_vlan_update(struct airoha_eth *eth, bool begin);
+ 
++struct net_device *airoha_eth_get_xpon_netdev(void);
++int airoha_eth_register_xpon(struct net_device *netdev,
++			     enum xpon_tech mode,
++			     const struct airoha_xpon_link_ops *ops,
++			     void *priv);
++void airoha_eth_unregister_xpon(struct net_device *netdev,
++				const struct airoha_xpon_link_ops *ops,
++				void *priv);
++void airoha_eth_xpon_update_link(struct net_device *netdev,
++				 const struct airoha_xpon_link_state *state);
++int airoha_eth_xpon_control_start(struct net_device *netdev);
++void airoha_eth_xpon_control_stop(struct net_device *netdev);
++void airoha_eth_xpon_dump_oam_rx_state(struct net_device *netdev);
++int airoha_eth_register_xpon_oam(struct net_device *netdev,
++				 struct airoha_xpon_oam_handler *handler);
++void airoha_eth_unregister_xpon_oam(struct net_device *netdev,
++				    struct airoha_xpon_oam_handler *handler);
++int airoha_eth_xmit_xpon_oam(struct net_device *netdev, struct sk_buff *skb,
++			     u8 channel, u16 gem_port_id);
++int airoha_eth_xpon_add_service(struct net_device *netdev,
++				const struct airoha_xpon_service_cfg *cfg);
++int airoha_eth_xpon_check_services(struct net_device *netdev,
++				   const struct airoha_xpon_service_cfg *configs,
++				   size_t count);
++int airoha_eth_xpon_get_tx_info(struct net_device *netdev, bool vlan_valid,
++				u16 vlan_id, bool pcp_valid, u8 pcp,
++				struct airoha_xpon_tx_info *info);
++bool airoha_eth_xpon_del_service(struct net_device *netdev, u32 cookie,
++				 u16 *gem_port_id);
++bool airoha_eth_xpon_has_gem_service(struct net_device *netdev,
++				     u16 gem_port_id);
++void airoha_eth_xpon_flush_services(struct net_device *netdev);
++int airoha_eth_xpon_validate_vlans(struct net_device *netdev,
++				   const struct xpon_vlan_config *configs,
++				   size_t count);
++int airoha_eth_xpon_replace_vlan(struct net_device *netdev,
++				 const struct xpon_vlan_config *config);
++int airoha_eth_xpon_delete_vlan(struct net_device *netdev, u32 cookie);
++void airoha_eth_xpon_retire_all(struct net_device *netdev);
++int airoha_eth_xpon_retire_channel(struct net_device *netdev,
++				   unsigned int channel);
++int airoha_eth_set_xpon_mode(struct net_device *netdev,
++			     enum xpon_tech mode);
++int airoha_eth_set_xpon_datapath(struct net_device *netdev,
++				 enum xpon_tech mode, bool enable);
++int airoha_eth_set_xpon_tcont_channel(struct net_device *netdev,
++				      unsigned int channel, bool enable);
++int econet_validate_xpon_gdm2(struct net_device *netdev,
++			      struct airoha_gdm_dev **gdm);
++int econet_xpon_lookup_service(struct airoha_gdm_dev *dev, bool vlan_valid,
++			       u16 vlan_id, bool pcp_valid, u8 pcp,
++			       struct airoha_xpon_tx_info *info);
++
++#if IS_ENABLED(CONFIG_AIROHA_XPON)
++int airoha_xpon_vlan_lookup_tags(const struct airoha_xpon_vlan_table *table,
++				 const struct airoha_xpon_vlan_packet *packet,
++				 u16 wire_id, bool downstream,
++				 struct xpon_vlan_config *config);
++int airoha_xpon_vlan_validate(const struct xpon_vlan_config *configs,
++			      size_t count);
++int airoha_xpon_vlan_select(const struct airoha_xpon_vlan_table *table,
++			    struct sk_buff *skb, u16 wire_id, bool downstream,
++			    struct xpon_vlan_config *config);
++int airoha_xpon_vlan_lookup(const struct airoha_xpon_vlan_table *table,
++			    __be16 tpid, u16 tci, u16 wire_id, bool downstream,
++			    struct xpon_vlan_config *config);
++int airoha_xpon_vlan_apply(struct sk_buff *skb,
++			   const struct xpon_vlan_rule *rule,
++			   struct airoha_xpon_vlan_undo *undo);
++int airoha_xpon_vlan_restore(struct sk_buff *skb,
++			     const struct airoha_xpon_vlan_undo *undo);
++const struct airoha_xpon_service_cfg *
++airoha_xpon_match_service(const struct airoha_xpon_service_table *table,
++			  bool vlan_valid, u16 vlan_id, bool pcp_valid, u8 pcp);
++int airoha_xpon_find_cookie(const struct airoha_xpon_service_table *table,
++			    u32 cookie);
++void airoha_xpon_forget_cookie(struct airoha_xpon_service_table *table,
++			       u32 cookie);
++int airoha_xpon_store_service(struct airoha_xpon_service_table *table,
++			      const struct airoha_xpon_service_cfg *cfg);
++int airoha_xpon_get_tx_info(struct net_device *netdev, bool vlan_valid,
++			    u16 vlan_id, bool pcp_valid, u8 pcp,
++			    struct airoha_xpon_tx_info *info);
++int airoha_eth_xpon_lookup_service(struct airoha_gdm_dev *dev, bool vlan_valid,
++				   u16 vlan_id, bool pcp_valid, u8 pcp,
++				   struct airoha_xpon_tx_info *info);
++int airoha_validate_xpon_gdm2(struct net_device *netdev,
++			      struct airoha_gdm_dev **gdm);
++bool airoha_xpon_has_10g_mac(struct airoha_eth *eth);
++int airoha_xpon_qdma_channel_close(struct airoha_gdm_dev *dev,
++				   unsigned int channel, bool close);
++int airoha_eth_attach_xpon(struct airoha_eth *eth,
++			   struct airoha_gdm_dev *dev,
++			   struct net_device *netdev);
++int airoha_xpon_add_hw(struct airoha_eth *eth, struct device_node *np,
++		       struct net_device *netdev);
++void airoha_xpon_del_hw(struct airoha_eth *eth);
++void airoha_xpon_shutdown_hw(struct airoha_eth *eth);
++#else
++static inline int airoha_xpon_vlan_select(
++	const struct airoha_xpon_vlan_table *table, struct sk_buff *skb,
++	u16 wire_id, bool downstream, struct xpon_vlan_config *config)
++{
++	return 0;
++}
++
++static inline int airoha_xpon_vlan_apply(struct sk_buff *skb,
++					 const struct xpon_vlan_rule *rule,
++					 struct airoha_xpon_vlan_undo *undo)
++{
++	return 0;
++}
++
++static inline int airoha_xpon_vlan_restore(
++	struct sk_buff *skb, const struct airoha_xpon_vlan_undo *undo)
++{
++	return 0;
++}
++
++static inline int airoha_xpon_find_cookie(
++	const struct airoha_xpon_service_table *table, u32 cookie)
++{
++	return -ENOENT;
++}
++
++static inline int airoha_eth_xpon_lookup_service(
++	struct airoha_gdm_dev *dev, bool vlan_valid, u16 vlan_id,
++	bool pcp_valid, u8 pcp, struct airoha_xpon_tx_info *info)
++{
++	return -ENOENT;
++}
++
++static inline int airoha_validate_xpon_gdm2(struct net_device *netdev,
++					    struct airoha_gdm_dev **gdm)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline bool airoha_xpon_has_10g_mac(struct airoha_eth *eth)
++{
++	return false;
++}
++
++static inline int airoha_xpon_qdma_channel_close(struct airoha_gdm_dev *dev,
++						 unsigned int channel,
++						 bool close)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline int airoha_eth_attach_xpon(struct airoha_eth *eth,
++					 struct airoha_gdm_dev *dev,
++					 struct net_device *netdev)
++{
++	return 0;
++}
++
++static inline int airoha_xpon_add_hw(struct airoha_eth *eth,
++				     struct device_node *np,
++				     struct net_device *netdev)
++{
++	return 0;
++}
++
++static inline void airoha_xpon_del_hw(struct airoha_eth *eth)
++{
++}
++
++static inline void airoha_xpon_shutdown_hw(struct airoha_eth *eth)
++{
++}
++#endif
++
+ extern struct mutex flow_offload_mutex;
+ 
+ static inline struct airoha_qdma *
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -1697,4 +1697,8 @@
+ 	rhashtable_destroy(&eth->ppe->l2_flows);
+ 	rhashtable_destroy(&eth->flow_table);
+ 	debugfs_remove(eth->ppe->debugfs_dir);
++}
++
++void airoha_ppe_xpon_vlan_update(struct airoha_eth *eth, bool begin)
++{
+ }
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -3,6 +3,7 @@
+  * Copyright (c) 2024 AIROHA Inc
+  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
+  */
++#include <linux/if_vlan.h>
+ #include <linux/of.h>
+ #include <linux/of_net.h>
+ #include <linux/of_reserved_mem.h>
+@@ -146,8 +147,8 @@
+ 	return 0;
+ }
+ 
+-static void airoha_set_gdm_port_fwd_cfg(struct airoha_eth *eth, u32 addr,
+-					u32 val)
++void airoha_set_gdm_port_fwd_cfg(struct airoha_eth *eth, u32 addr,
++				 u32 val)
+ {
+ 	airoha_fe_rmw(eth, addr, GDM_OCFQ_MASK,
+ 		      FIELD_PREP(GDM_OCFQ_MASK, val));
+@@ -159,7 +160,7 @@
+ 		      FIELD_PREP(GDM_UCFQ_MASK, val));
+ }
+ 
+-static int airoha_set_vip_for_gdm_port(struct airoha_gdm_dev *dev, bool enable)
++int airoha_set_vip_for_gdm_port(struct airoha_gdm_dev *dev, bool enable)
+ {
+ 	struct airoha_gdm_port *port = dev->port;
+ 	struct airoha_eth *eth = dev->eth;
+@@ -647,6 +648,9 @@
+ 		      GDM_PAD_EN_MASK | GDM_STRIP_CRC_MASK);
+ 	airoha_fe_set(eth, REG_GDM_FWD_CFG(AIROHA_GDM4_IDX),
+ 		      GDM_PAD_EN_MASK | GDM_STRIP_CRC_MASK);
++	if (eth->soc->gpon_metadata)
++		airoha_fe_set(eth, REG_GDM_FWD_CFG(AIROHA_GDM2_IDX),
++			      GDM_PAD_EN_MASK);
+ 
+ 	/* Enable split for MIB counters for GDM3 and GDM4 */
+ 	airoha_fe_set(eth, REG_FE_GDM_MIB_CFG(AIROHA_GDM3_IDX),
+@@ -878,8 +882,344 @@
+ 	skb->ip_summed = CHECKSUM_PARTIAL;
+ 
+ 	return 0;
++}
++
++static struct airoha_gdm_dev *
++airoha_qdma_get_xpon_dev(struct airoha_eth *eth)
++{
++	int i, j;
++
++	for (i = 0; i < ARRAY_SIZE(eth->ports); i++) {
++		struct airoha_gdm_port *port = eth->ports[i];
++
++		if (!port || port->id != AIROHA_GDM2_IDX)
++			continue;
++
++		for (j = 0; j < ARRAY_SIZE(port->devs); j++) {
++			struct airoha_gdm_dev *dev = port->devs[j];
++
++			if (dev &&
++			    test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags))
++				return dev;
++		}
++	}
++
++	return ERR_PTR(-ENODEV);
+ }
+ 
++static bool airoha_xpon_rx_oam_deliver(struct airoha_gdm_dev *dev,
++				       struct sk_buff *skb, u8 channel,
++				       u16 gem_port_id, u32 flags)
++{
++	struct airoha_xpon_oam_handler *handler;
++	bool consumed = false;
++
++	atomic64_inc(&dev->xpon_oam_rx_packets);
++	atomic64_add(skb->len, &dev->xpon_oam_rx_bytes);
++
++	rcu_read_lock();
++	if (dev->xpon_netlink) {
++		u32 ctrl_flags = xpon_tech_is_ieee(
++			(enum xpon_tech)READ_ONCE(dev->xpon_mode)) ?
++			XPON_CTRL_F_OAM : XPON_CTRL_F_OMCI;
++
++		if (flags & AIROHA_XPON_OAM_RX_F_MIC_PRESENT)
++			ctrl_flags |= XPON_CTRL_F_MIC_PRESENT;
++		if (flags & AIROHA_XPON_OAM_RX_F_MIC_VALID)
++			ctrl_flags |= XPON_CTRL_F_MIC_VALID;
++		if (flags & AIROHA_XPON_OAM_RX_F_CRC_ERROR)
++			ctrl_flags |= XPON_CTRL_F_CRC_ERROR;
++		consumed = xpon_netdev_rx_ctrl(dev->xpon_netlink, skb,
++					       gem_port_id, channel,
++					       ctrl_flags);
++	} else {
++		handler = rcu_dereference(dev->xpon_oam);
++		if (handler && handler->rx)
++			consumed = handler->rx(handler->priv, skb, channel,
++					       gem_port_id, flags);
++		else
++			atomic64_inc(&dev->xpon_oam_rx_no_handler);
++	}
++	rcu_read_unlock();
++
++	if (consumed) {
++		atomic64_inc(&dev->xpon_oam_rx_delivered);
++	} else {
++		atomic64_inc(&dev->xpon_oam_rx_dropped);
++		dev_kfree_skb_any(skb);
++	}
++
++	return consumed;
++}
++
++static bool airoha_xpon_receive_data(struct airoha_gdm_dev *dev,
++				     struct sk_buff *skb, u8 channel,
++				     u16 wire_id)
++{
++	if (dev->xpon_netlink)
++		return xpon_netdev_rx_data(dev->xpon_netlink, skb, wire_id,
++					   channel);
++	return false;
++}
++
++static struct sk_buff *airoha_xpon_rx_vlan(struct airoha_gdm_dev *dev,
++					   struct net_device *netdev,
++					   struct sk_buff *skb, u16 wire_id)
++{
++	struct xpon_vlan_config config;
++	int ret;
++
++	if (!test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags) ||
++	    !airoha_xpon_mode_is_itu(READ_ONCE(dev->xpon_mode)) ||
++	    !READ_ONCE(dev->xpon_vlans.count))
++		return skb;
++
++	spin_lock_bh(&dev->xpon_service_lock);
++	ret = airoha_xpon_vlan_select(&dev->xpon_vlans, skb, wire_id, true,
++				      &config);
++	spin_unlock_bh(&dev->xpon_service_lock);
++	if (ret <= 0)
++		return skb;
++
++	if (config.downstream.drop) {
++		dev_kfree_skb_any(skb);
++		dev_core_stats_rx_dropped_inc(netdev);
++		return NULL;
++	}
++
++	if (config.downstream.new_tpid || config.downstream.new_tci_mask) {
++		ret = airoha_xpon_vlan_apply(skb, &config.downstream, NULL);
++		if (ret == -EACCES || ret == -ENOMEM) {
++			dev_kfree_skb_any(skb);
++			dev_core_stats_rx_dropped_inc(netdev);
++			return NULL;
++		}
++	}
++
++	return skb;
++}
++
++static struct sk_buff *airoha_xpon_rx_untag(struct airoha_gdm_dev *dev,
++					    struct net_device *netdev,
++					    struct sk_buff *skb)
++{
++	u16 vid = READ_ONCE(dev->xpon_strip_vid);
++	const struct vlan_hdr *vhdr;
++	bool wanted;
++
++	if (!vid || skb->protocol != htons(ETH_P_8021Q) ||
++	    !pskb_may_pull(skb, VLAN_HLEN))
++		return skb;
++	vhdr = (const struct vlan_hdr *)skb->data;
++	if ((ntohs(vhdr->h_vlan_TCI) & VLAN_VID_MASK) != vid)
++		return skb;
++
++	rcu_read_lock();
++	wanted = __vlan_find_dev_deep_rcu(netdev, htons(ETH_P_8021Q), vid);
++	rcu_read_unlock();
++	if (wanted)
++		return skb;
++
++	skb = skb_vlan_untag(skb);
++	if (skb)
++		__vlan_hwaccel_clear_tag(skb);
++	return skb;
++}
++
++static int airoha_xpon_tx_vlan(struct airoha_gdm_dev *dev, struct sk_buff *skb,
++			       u16 wire_id, struct airoha_xpon_tx_info *info,
++			       struct airoha_xpon_vlan_undo *undo)
++{
++	struct xpon_vlan_config config;
++	int ret, index;
++
++	if (!test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags) ||
++	    !airoha_xpon_mode_is_itu(READ_ONCE(dev->xpon_mode)))
++		return 0;
++
++	if (READ_ONCE(dev->xpon_tx_stopped))
++		return -ENETDOWN;
++
++	spin_lock_bh(&dev->xpon_service_lock);
++	ret = airoha_xpon_vlan_select(&dev->xpon_vlans, skb, wire_id, false,
++				      &config);
++	if (ret > 0 && config.upstream.drop)
++		ret = -EACCES;
++	if (ret > 0) {
++		index = airoha_xpon_find_cookie(&dev->xpon_services,
++						config.cookie);
++		if (index < 0 || dev->xpon_services.rules[index].gem_port_id !=
++				 config.wire_id) {
++			ret = -ENOENT;
++		} else {
++			const struct airoha_xpon_service_cfg *service;
++
++			service = &dev->xpon_services.rules[index];
++			*info = (struct airoha_xpon_tx_info) {
++				.gem_port_id = service->gem_port_id,
++				.tcont = service->tcont,
++				.queue = service->queue,
++			};
++		}
++	}
++	spin_unlock_bh(&dev->xpon_service_lock);
++	if (ret <= 0)
++		return ret;
++
++	ret = airoha_xpon_vlan_apply(skb, &config.upstream, undo);
++	if (!ret && skb_vlan_tag_present(skb)) {
++		skb_reset_mac_header(skb);
++		ret = __vlan_insert_tag(skb, skb->vlan_proto,
++					skb_vlan_tag_get(skb));
++		if (ret)
++			return ret;
++		skb->protocol = skb->vlan_proto;
++		__vlan_hwaccel_clear_tag(skb);
++		if (skb->ip_summed == CHECKSUM_COMPLETE)
++			skb->ip_summed = CHECKSUM_NONE;
++	}
++
++	return ret ?: 1;
++}
++
++static bool airoha_xpon_skb_vlan(struct sk_buff *skb, u16 *vid, u8 *priority)
++{
++	u16 vlan_id = 0;
++	u8 pcp = 0;
++	bool vlan_valid;
++
++	vlan_valid = skb_vlan_tag_present(skb);
++	if (vlan_valid) {
++		u16 tci = skb_vlan_tag_get(skb);
++
++		vlan_id = tci & VLAN_VID_MASK;
++		pcp = (tci & VLAN_PRIO_MASK) >> VLAN_PRIO_SHIFT;
++	} else {
++		struct vlan_ethhdr vlan_hdr_buf;
++		const struct vlan_ethhdr *vlan_hdr;
++
++		vlan_hdr = skb_header_pointer(skb, 0, sizeof(vlan_hdr_buf),
++					      &vlan_hdr_buf);
++		if (vlan_hdr && eth_type_vlan(vlan_hdr->h_vlan_proto)) {
++			u16 tci = ntohs(vlan_hdr->h_vlan_TCI);
++
++			vlan_id = tci & VLAN_VID_MASK;
++			pcp = (tci & VLAN_PRIO_MASK) >> VLAN_PRIO_SHIFT;
++			vlan_valid = true;
++		}
++	}
++
++	*vid = vlan_id;
++	*priority = pcp;
++	return vlan_valid;
++}
++
++static int
++airoha_eth_xpon_classify(struct airoha_gdm_dev *dev, struct sk_buff *skb,
++			 struct airoha_xpon_tx_info *info)
++{
++	u16 vlan_id;
++	u8 pcp;
++	bool vlan_valid = airoha_xpon_skb_vlan(skb, &vlan_id, &pcp);
++
++	return airoha_eth_xpon_lookup_service(dev, vlan_valid, vlan_id,
++					      vlan_valid, pcp, info);
++}
++
++int airoha_gdm_xpon_start(struct airoha_gdm_dev *dev)
++{
++	int ret = 0;
++
++	mutex_lock(&dev->xpon_lock);
++	if (!dev->xpon_started) {
++		if (dev->xpon_netlink)
++			ret = xpon_netdev_open(dev->xpon_netlink);
++		else if (dev->xpon_ops)
++			ret = dev->xpon_ops->start(dev->xpon_priv);
++		if (!ret)
++			dev->xpon_started = true;
++	}
++	mutex_unlock(&dev->xpon_lock);
++
++	return ret;
++}
++
++void airoha_gdm_xpon_stop(struct airoha_gdm_dev *dev)
++{
++	mutex_lock(&dev->xpon_lock);
++	if (dev->xpon_started) {
++		dev->xpon_started = false;
++		if (dev->xpon_netlink)
++			xpon_netdev_stop(dev->xpon_netlink);
++		else if (dev->xpon_ops)
++			dev->xpon_ops->stop(dev->xpon_priv);
++	}
++	mutex_unlock(&dev->xpon_lock);
++}
++
++int airoha_eth_register_xpon_mac_irq(struct net_device *netdev,
++				     irq_handler_t fn, void *priv)
++{
++	struct airoha_gdm_dev *dev = airoha_gdm_from_netdev(netdev);
++
++	if (!dev)
++		return -EINVAL;
++
++	mutex_lock(&dev->xpon_lock);
++	WRITE_ONCE(dev->xpon_mac_irq_priv, priv);
++	smp_wmb();
++	WRITE_ONCE(dev->xpon_mac_irq, fn);
++	mutex_unlock(&dev->xpon_lock);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(airoha_eth_register_xpon_mac_irq);
++
++int airoha_qdma_mips_set_xpon_irq(struct airoha_qdma *qdma,
++				  enum xpon_tech mode, bool enable)
++{
++	return -EOPNOTSUPP;
++}
++
++void airoha_qdma_start(struct airoha_qdma *qdma)
++{
++}
++
++void airoha_qdma_stop(struct airoha_qdma *qdma)
++{
++}
++
++static int airoha_gdm_phylink_connect(struct airoha_gdm_dev *gdm,
++				      bool allow_no_phy)
++{
++	int err;
++
++	if (!gdm->phylink)
++		return -ENODEV;
++
++	err = phylink_of_phy_connect(gdm->phylink,
++				     netdev_from_priv(gdm)->dev.of_node, 0);
++	if (err) {
++		if (allow_no_phy && err == -ENODEV)
++			return 0;
++		return err;
++	}
++
++	phylink_start(gdm->phylink);
++	gdm->phylink_started = true;
++	return 0;
++}
++
++static void airoha_gdm_phylink_disconnect(struct airoha_gdm_dev *gdm)
++{
++	if (!gdm->phylink_started)
++		return;
++
++	phylink_stop(gdm->phylink);
++	phylink_disconnect_phy(gdm->phylink);
++	gdm->phylink_started = false;
++}
++
+ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ {
+ 	enum dma_data_direction dir = page_pool_get_dma_dir(q->page_pool);
+@@ -889,9 +1229,10 @@
+ 	while (done < budget) {
+ 		struct airoha_queue_entry *e = &q->entry[q->tail];
+ 		struct airoha_qdma_desc *desc = &q->desc[q->tail];
+-		u32 hash, reason, msg1, desc_ctrl;
++		u32 hash, reason, msg0, msg1, desc_ctrl;
+ 		struct airoha_gdm_dev *dev;
+ 		struct net_device *netdev;
++		bool xpon_oam;
+ 		int data_len, len;
+ 		struct page *page;
+ 
+@@ -913,7 +1254,13 @@
+ 		if (!len || data_len < len)
+ 			goto free_frag;
+ 
+-		dev = airoha_qdma_get_gdm_dev(eth, desc);
++		msg0 = le32_to_cpu(READ_ONCE(desc->msg0));
++		xpon_oam = eth->soc->gpon_metadata &&
++			   (msg0 & EN7523_QDMA_ETH_RXMSG_OAM_MASK);
++		if (xpon_oam)
++			dev = airoha_qdma_get_xpon_dev(eth);
++		else
++			dev = airoha_qdma_get_gdm_dev(eth, desc);
+ 		if (IS_ERR(dev))
+ 			goto free_frag;
+ 
+@@ -933,14 +1280,20 @@
+ 			q->skb->ip_summed = CHECKSUM_UNNECESSARY;
+ 			skb_record_rx_queue(q->skb, qid);
+ 
+-			if (airoha_qdma_lro_rx_skb(q, desc, msg1, len)) {
++			if (!xpon_oam &&
++			    airoha_qdma_lro_rx_skb(q, desc, msg1, len)) {
+ 				dev_core_stats_rx_dropped_inc(netdev);
+ 				dev_kfree_skb(q->skb);
+ 				q->skb = NULL;
+ 				continue;
+ 			}
+ 
+-			q->skb->protocol = eth_type_trans(q->skb, netdev);
++			if (xpon_oam) {
++				skb_reset_mac_header(q->skb);
++				q->skb->protocol = 0;
++			} else {
++				q->skb->protocol = eth_type_trans(q->skb, netdev);
++			}
+ 		} else { /* scattered frame */
+ 			struct skb_shared_info *shinfo = skb_shinfo(q->skb);
+ 			int nr_frags = shinfo->nr_frags;
+@@ -956,6 +1309,27 @@
+ 		if (FIELD_GET(QDMA_DESC_MORE_MASK, desc_ctrl))
+ 			continue;
+ 
++		if (xpon_oam) {
++			u16 gem_port_id = FIELD_GET(EN7523_QDMA_ETH_RXMSG_GEM_MASK,
++						    msg0);
++			u16 channel = FIELD_GET(EN7523_QDMA_ETH_RXMSG_CHAN_MASK,
++						msg0);
++			u32 flags = 0;
++
++			if (!(msg0 & EN7523_QDMA_ETH_RXMSG_NO_MIC_MASK))
++				flags |= AIROHA_XPON_OAM_RX_F_MIC_PRESENT;
++			if (!(msg0 & EN7523_QDMA_ETH_RXMSG_CRC_ERR_MASK))
++				flags |= AIROHA_XPON_OAM_RX_F_MIC_VALID;
++			else
++				flags |= AIROHA_XPON_OAM_RX_F_CRC_ERROR;
++
++			airoha_xpon_rx_oam_deliver(dev, q->skb, channel,
++						   gem_port_id, flags);
++			q->skb = NULL;
++			done++;
++			continue;
++		}
++
+ 		if (netdev_uses_dsa(netdev)) {
+ 			struct airoha_gdm_port *port = dev->port;
+ 
+@@ -964,7 +1338,6 @@
+ 			 * DMA descriptor. Report DSA tag to the DSA stack
+ 			 * via skb dst info.
+ 			 */
+-			u32 msg0 = le32_to_cpu(READ_ONCE(desc->msg0));
+ 			u32 sptag = FIELD_GET(QDMA_ETH_RXMSG_SPTAG, msg0);
+ 
+ 			if (sptag < ARRAY_SIZE(port->dsa_meta) &&
+@@ -983,6 +1356,36 @@
+ 			airoha_ppe_check_skb(&eth->ppe->dev, q->skb, hash,
+ 					     false);
+ 
++		if (eth->soc->gpon_metadata &&
++		    test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags)) {
++			bool consumed;
++			u8 channel = FIELD_GET(EN7523_QDMA_ETH_RXMSG_CHAN_MASK,
++					       msg0);
++			u16 gem = FIELD_GET(EN7523_QDMA_ETH_RXMSG_GEM_MASK,
++					    msg0);
++
++			skb_push(q->skb, ETH_HLEN);
++			consumed = airoha_xpon_receive_data(dev, q->skb,
++							    channel, gem);
++			if (consumed) {
++				q->skb = NULL;
++				done++;
++				continue;
++			}
++			q->skb = airoha_xpon_rx_vlan(dev, netdev, q->skb, gem);
++			if (!q->skb) {
++				done++;
++				continue;
++			}
++			skb_pull(q->skb, ETH_HLEN);
++		}
++
++		q->skb = airoha_xpon_rx_untag(dev, netdev, q->skb);
++		if (!q->skb) {
++			done++;
++			continue;
++		}
++
+ 		done++;
+ 		napi_gro_receive(&q->napi, q->skb);
+ 		q->skb = NULL;
+@@ -2178,6 +2581,8 @@
+ 					 VLAN_ETH_HLEN + netdev->mtu));
+ }
+ 
++static int airoha_dev_stop(struct net_device *netdev);
++
+ static int airoha_dev_open(struct net_device *netdev)
+ {
+ 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+@@ -2201,18 +2606,34 @@
+ 		return -EBUSY;
+ 	}
+ 
+-	err = phylink_of_phy_connect(dev->phylink, netdev->dev.of_node, 0);
++	err = airoha_gdm_phylink_connect(
++		dev, test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags));
+ 	if (err) {
+ 		netdev_err(netdev, "could not attach PHY: %d\n", err);
+ 		return err;
+ 	}
+ 
+-	phylink_start(dev->phylink);
++	if (test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags)) {
++		unsigned long flags;
++		bool link;
+ 
++		spin_lock_irqsave(&dev->xpon_state_lock, flags);
++		link = dev->xpon_link.valid && dev->xpon_link.link;
++		spin_unlock_irqrestore(&dev->xpon_state_lock, flags);
++
++		if (link)
++			netif_carrier_on(netdev);
++		else
++			netif_carrier_off(netdev);
++	}
++
+ 	netif_tx_start_all_queues(netdev);
+ 	err = airoha_set_vip_for_gdm_port(dev, true);
+-	if (err)
++	if (err) {
++		netif_tx_disable(netdev);
++		airoha_gdm_phylink_disconnect(dev);
+ 		return err;
++	}
+ 
+ 	/* It seems GDM3 and GDM4 needs SPORT enabled to correctly work */
+ 	if (netdev_uses_dsa(netdev) || port->id > 2)
+@@ -2234,6 +2655,13 @@
+ 	if (netdev->features & NETIF_F_LRO)
+ 		airoha_dev_lro_enable(dev);
+ 
++	err = airoha_gdm_xpon_start(dev);
++	if (err) {
++		netdev_err(netdev, "failed to start xPON provider: %d\n", err);
++		airoha_dev_stop(netdev);
++		return err;
++	}
++
+ 	return 0;
+ }
+ 
+@@ -2241,13 +2669,18 @@
+ {
+ 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+ 	struct airoha_gdm_port *port = dev->port;
++	bool xpon_control;
+ 
++	airoha_gdm_xpon_stop(dev);
+ 	netif_tx_disable(netdev);
+-	airoha_set_vip_for_gdm_port(dev, false);
++	netif_carrier_off(netdev);
++	xpon_control = READ_ONCE(dev->xpon_control_started);
++	if (!xpon_control)
++		airoha_set_vip_for_gdm_port(dev, false);
+ 
+ 	if (--port->users)
+ 		airoha_ppe_set_xmit_frame_size(dev);
+-	else
++	else if (!xpon_control)
+ 		airoha_set_gdm_port_fwd_cfg(dev->eth,
+ 					    REG_GDM_FWD_CFG(port->id),
+ 					    FE_PSE_PORT_DROP);
+@@ -2255,8 +2688,7 @@
+ 	if (netdev->features & NETIF_F_LRO)
+ 		airoha_dev_lro_disable(dev);
+ 
+-	phylink_stop(dev->phylink);
+-	phylink_disconnect_phy(dev->phylink);
++	airoha_gdm_phylink_disconnect(dev);
+ 
+ 	return 0;
+ }
+@@ -2619,10 +3051,13 @@
+ 	return 0;
+ }
+ 
+-static netdev_tx_t airoha_dev_xmit(struct sk_buff *skb,
+-				   struct net_device *netdev)
++static netdev_tx_t __airoha_dev_xmit(struct sk_buff *skb,
++				     struct net_device *netdev,
++				     const struct airoha_xpon_tx_info *xpon)
+ {
+ 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++	struct airoha_xpon_tx_info classified;
++	bool xpon_oam = xpon && xpon->oam;
+ 	u32 nr_frags, tag, msg0, msg1, len;
+ 	struct airoha_queue_entry *e;
+ 	struct airoha_qdma *qdma;
+@@ -2634,23 +3069,70 @@
+ 	u16 index;
+ 	u8 fport;
+ 
++	if (unlikely(READ_ONCE(dev->xpon_tx_stopped))) {
++		if (xpon_oam)
++			return NETDEV_TX_BUSY;
++		dev_kfree_skb_any(skb);
++		netdev->stats.tx_dropped++;
++		return NETDEV_TX_OK;
++	}
++
+ 	rcu_read_lock();
+ 	qdma = rcu_dereference(dev->qdma);
+-	qid = airoha_qdma_get_txq(qdma, skb_get_queue_mapping(skb));
+-	tag = airoha_get_dsa_tag(skb, netdev);
++	if (!xpon && test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags)) {
++		enum xpon_tech xmode = READ_ONCE(dev->xpon_mode);
+ 
+-	msg0 = FIELD_PREP(QDMA_ETH_TXMSG_CHAN_MASK,
+-			  qid / AIROHA_NUM_QOS_QUEUES) |
+-	       FIELD_PREP(QDMA_ETH_TXMSG_QUEUE_MASK,
+-			  qid % AIROHA_NUM_QOS_QUEUES) |
+-	       FIELD_PREP(QDMA_ETH_TXMSG_SP_TAG_MASK, tag);
+-	if (skb->ip_summed == CHECKSUM_PARTIAL)
++		if (airoha_xpon_mode_is_itu(xmode)) {
++			if (airoha_eth_xpon_classify(dev, skb, &classified))
++				goto error;
++			if (classified.tag) {
++				skb = vlan_insert_tag(skb, htons(ETH_P_8021Q),
++						      classified.tag_tci);
++				if (!skb)
++					goto error;
++			}
++			xpon = &classified;
++		} else if (airoha_xpon_mode_is_ieee(xmode)) {
++			memset(&classified, 0, sizeof(classified));
++			classified.queue = skb_get_queue_mapping(skb) %
++					   AIROHA_NUM_QOS_QUEUES;
++			xpon = &classified;
++		}
++	}
++	if (xpon && !xpon_oam && dev->xpon_netlink &&
++	    airoha_xpon_mode_is_ieee(READ_ONCE(dev->xpon_mode)) &&
++	    !xpon_netdev_llid_registered(dev->xpon_netlink, xpon->tcont))
++		goto error;
++
++	qid = airoha_qdma_get_txq(qdma, xpon ? xpon->queue :
++				  skb_get_queue_mapping(skb));
++	if (xpon) {
++		if (!qdma->eth->soc->gpon_metadata)
++			goto error;
++
++		msg0 = FIELD_PREP(QDMA_ETH_TXMSG_QUEUE_MASK, xpon->queue) |
++		       FIELD_PREP(QDMA_ETH_TXMSG_CHAN_MASK, xpon->tcont) |
++		       FIELD_PREP(QDMA_ETH_TXMSG_SP_TAG_MASK,
++				  xpon->gem_port_id);
++		if (xpon->oam)
++			msg0 |= QDMA_ETH_TXMSG_OAM_MASK;
++		if (xpon->mic_idx)
++			msg0 |= QDMA_ETH_TXMSG_MIC_IDX_MASK;
++	} else {
++		tag = airoha_get_dsa_tag(skb, netdev);
++		msg0 = FIELD_PREP(QDMA_ETH_TXMSG_CHAN_MASK,
++				  qid / AIROHA_NUM_QOS_QUEUES) |
++		       FIELD_PREP(QDMA_ETH_TXMSG_QUEUE_MASK,
++				  qid % AIROHA_NUM_QOS_QUEUES) |
++		       FIELD_PREP(QDMA_ETH_TXMSG_SP_TAG_MASK, tag);
++	}
++	if (!xpon_oam && skb->ip_summed == CHECKSUM_PARTIAL)
+ 		msg0 |= FIELD_PREP(QDMA_ETH_TXMSG_TCO_MASK, 1) |
+ 			FIELD_PREP(QDMA_ETH_TXMSG_UCO_MASK, 1) |
+ 			FIELD_PREP(QDMA_ETH_TXMSG_ICO_MASK, 1);
+ 
+ 	/* TSO: fill MSS info in tcp checksum field */
+-	if (skb_is_gso(skb)) {
++	if (!xpon_oam && skb_is_gso(skb)) {
+ 		if (skb_cow_head(skb, 0))
+ 			goto error;
+ 
+@@ -2664,9 +3146,14 @@
+ 	}
+ 
+ 	fport = airoha_get_fe_port(dev);
+-	msg1 = FIELD_PREP(QDMA_ETH_TXMSG_NBOQ_MASK, dev->nbq) |
++	msg1 = FIELD_PREP(QDMA_ETH_TXMSG_NBOQ_MASK,
++			  xpon ? xpon->tcont : dev->nbq) |
+ 	       FIELD_PREP(QDMA_ETH_TXMSG_FPORT_MASK, fport) |
+ 	       FIELD_PREP(QDMA_ETH_TXMSG_METER_MASK, 0x7f);
++	if (xpon)
++		msg1 |= GENMASK(10, 0);
++	if (xpon_oam)
++		msg1 |= QDMA_ETH_TXMSG_NO_DROP;
+ 
+ 	q = &qdma->q_tx[qid];
+ 	if (WARN_ON_ONCE(!q->ndesc))
+@@ -2763,13 +3250,117 @@
+ error_unlock:
+ 	spin_unlock_bh(&q->lock);
+ error:
++	if (xpon_oam) {
++		rcu_read_unlock();
++		return NETDEV_TX_BUSY;
++	}
+ 	dev_kfree_skb_any(skb);
+ 	netdev->stats.tx_dropped++;
+ 	rcu_read_unlock();
++
++	return NETDEV_TX_OK;
++}
++
++static netdev_tx_t airoha_dev_xmit(struct sk_buff *skb,
++				   struct net_device *netdev)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++	struct airoha_xpon_vlan_undo undo;
++	struct airoha_xpon_tx_info info;
++	netdev_tx_t ret;
++	int rewritten;
++
++	rewritten = airoha_xpon_tx_vlan(dev, skb, U16_MAX, &info, &undo);
++	if (rewritten < 0)
++		goto drop;
++
++	ret = __airoha_dev_xmit(skb, netdev, rewritten ? &info : NULL);
++	if (ret == NETDEV_TX_BUSY && rewritten &&
++	    airoha_xpon_vlan_restore(skb, &undo))
++		goto drop;
++	return ret;
+ 
++drop:
++	dev_kfree_skb_any(skb);
++	netdev->stats.tx_dropped++;
+ 	return NETDEV_TX_OK;
+ }
+ 
++netdev_tx_t airoha_eth_xmit_xpon_data(struct net_device *netdev,
++				      struct sk_buff *skb, u8 channel,
++				      u16 gem_port_id, u8 queue)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++	struct airoha_xpon_tx_info info = {
++		.tcont = channel,
++		.gem_port_id = gem_port_id,
++		.queue = queue,
++	};
++	struct airoha_xpon_vlan_undo undo;
++	struct net_device *upper = skb->dev;
++	u16 old_queue = skb_get_queue_mapping(skb);
++	struct netdev_queue *txq;
++	netdev_tx_t ret;
++	int rewritten;
++
++	if (channel >= 32 || queue >= 8 || gem_port_id >= 4096 ||
++	    !test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags) ||
++	    READ_ONCE(dev->xpon_tx_stopped)) {
++		dev_kfree_skb_any(skb);
++		return NETDEV_TX_OK;
++	}
++	rewritten = airoha_xpon_tx_vlan(dev, skb, gem_port_id, &info, &undo);
++	if (rewritten < 0) {
++		dev_kfree_skb_any(skb);
++		netdev->stats.tx_dropped++;
++		return NETDEV_TX_OK;
++	}
++	skb->dev = netdev;
++	skb_set_queue_mapping(skb, queue % netdev->real_num_tx_queues);
++	txq = skb_get_tx_queue(netdev, skb);
++	__netif_tx_lock_bh(txq);
++	ret = __airoha_dev_xmit(skb, netdev, &info);
++	__netif_tx_unlock_bh(txq);
++	if (ret == NETDEV_TX_BUSY) {
++		if (rewritten && airoha_xpon_vlan_restore(skb, &undo)) {
++			dev_kfree_skb_any(skb);
++			netdev->stats.tx_dropped++;
++			return NETDEV_TX_OK;
++		}
++		skb->dev = upper;
++		skb_set_queue_mapping(skb, old_queue);
++	}
++	return ret;
++}
++EXPORT_SYMBOL_GPL(airoha_eth_xmit_xpon_data);
++
++int airoha_qdma_xmit_xpon_oam(struct net_device *netdev, struct sk_buff *skb,
++			      u8 channel, u16 gem_port_id)
++{
++	struct airoha_xpon_tx_info info = {
++		.tcont = channel,
++		.queue = 7,
++		.oam = true,
++	};
++	struct airoha_gdm_dev *dev;
++	netdev_tx_t ret;
++	int err;
++
++	err = airoha_validate_xpon_gdm2(netdev, &dev);
++	if (err)
++		return err;
++	if (!skb || gem_port_id > FIELD_MAX(QDMA_ETH_TXMSG_SP_TAG_MASK))
++		return -EINVAL;
++
++	info.gem_port_id = gem_port_id;
++	skb->dev = netdev;
++	skb_set_queue_mapping(skb, 7);
++	__netif_tx_lock_bh(skb_get_tx_queue(netdev, skb));
++	ret = __airoha_dev_xmit(skb, netdev, &info);
++	__netif_tx_unlock_bh(netdev_get_tx_queue(netdev, 7));
++	return ret == NETDEV_TX_BUSY ? -EBUSY : 0;
++}
++
+ static void airoha_ethtool_get_drvinfo(struct net_device *netdev,
+ 				       struct ethtool_drvinfo *info)
+ {
+@@ -2845,8 +3436,38 @@
+ 				  struct ethtool_link_ksettings *cmd)
+ {
+ 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++	bool xpon_managed = test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags);
++	struct airoha_xpon_link_state state;
++	unsigned long flags;
+ 
+-	return phylink_ethtool_ksettings_get(dev->phylink, cmd);
++	if (!xpon_managed)
++		return phylink_ethtool_ksettings_get(dev->phylink, cmd);
++
++	if (dev->xpon_netlink)
++		return xpon_ethtool_get_link_ksettings(dev->xpon_netlink, cmd);
++
++	spin_lock_irqsave(&dev->xpon_state_lock, flags);
++	state = dev->xpon_link;
++	spin_unlock_irqrestore(&dev->xpon_state_lock, flags);
++
++	if (!state.valid && dev->phylink_started)
++		return phylink_ethtool_ksettings_get(dev->phylink, cmd);
++
++	ethtool_link_ksettings_zero_link_mode(cmd, supported);
++	ethtool_link_ksettings_zero_link_mode(cmd, advertising);
++	ethtool_link_ksettings_zero_link_mode(cmd, lp_advertising);
++	linkmode_set_bit(ETHTOOL_LINK_MODE_FIBRE_BIT,
++			 cmd->link_modes.supported);
++	linkmode_set_bit(ETHTOOL_LINK_MODE_FIBRE_BIT,
++			 cmd->link_modes.advertising);
++
++	cmd->base.speed = state.valid ? state.speed : SPEED_UNKNOWN;
++	cmd->base.duplex = state.valid ? state.duplex : DUPLEX_UNKNOWN;
++	cmd->base.autoneg = AUTONEG_DISABLE;
++	cmd->base.port = state.valid ? state.port : PORT_FIBRE;
++	cmd->base.phy_address = 0xff;
++
++	return 0;
+ }
+ 
+ static int
+@@ -2855,6 +3476,9 @@
+ {
+ 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+ 
++	if (test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags))
++		return -EOPNOTSUPP;
++
+ 	return phylink_ethtool_ksettings_set(dev->phylink, cmd);
+ }
+ 
+@@ -2867,9 +3491,18 @@
+ 	int i;
+ 
+ 	qdma = airoha_qdma_deref(dev);
+-	for (i = 0; i < AIROHA_NUM_QOS_QUEUES; i++)
+-		airoha_qdma_clear(qdma, REG_QUEUE_CLOSE_CFG(channel),
+-				  TXQ_DISABLE_CHAN_QUEUE_MASK(channel, i));
++	if (dev->port->id == AIROHA_GDM2_IDX &&
++	    test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags) &&
++	    airoha_xpon_has_10g_mac(dev->eth)) {
++		int err = airoha_xpon_qdma_channel_close(dev, channel, false);
++
++		if (err)
++			return err;
++	} else {
++		for (i = 0; i < AIROHA_NUM_QOS_QUEUES; i++)
++			airoha_qdma_clear(qdma, REG_QUEUE_CLOSE_CFG(channel),
++					  TXQ_DISABLE_CHAN_QUEUE_MASK(channel, i));
++	}
+ 
+ 	for (i = 0; i < n_weights; i++) {
+ 		u32 status;
+@@ -3235,6 +3868,54 @@
+ 	return airoha_qdma_set_trtcm_param(qdma, channel, addr,
+ 					   TRTCM_BUCKETSIZE_SHIFT_MODE,
+ 					   mode, val);
++}
++
++static int airoha_qdma_set_tx_rate_limit(struct net_device *netdev,
++					 int channel, u32 rate,
++					 u32 bucket_size);
++
++int airoha_qdma_set_gpon_dba_report(struct net_device *netdev,
++				    int channel, bool enable)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++	struct airoha_qdma *qdma = airoha_qdma_deref(dev);
++	u32 rate = enable ? EN7523_GPON_DBA_RATE_KBPS : 0;
++	int mode, err;
++
++	for (mode = TRTCM_COMMIT_MODE; mode <= TRTCM_PEAK_MODE; mode++) {
++		u32 bucket_size = mode == TRTCM_COMMIT_MODE ?
++				  EN7523_GPON_DBA_CBS_BYTES :
++				  EN7523_GPON_DBA_PBS_BYTES;
++
++		err = airoha_qdma_set_trtcm_config(qdma, channel,
++						   REG_EGRESS_TRTCM_CFG, mode,
++						   false, TRTCM_PKT_MODE);
++		if (err)
++			return err;
++
++		err = airoha_qdma_set_trtcm_config(qdma, channel,
++						   REG_EGRESS_TRTCM_CFG, mode,
++						   false, TRTCM_TICK_SEL);
++		if (err)
++			return err;
++
++		err = airoha_qdma_set_trtcm_config(qdma, channel,
++						   REG_EGRESS_TRTCM_CFG, mode,
++						   enable, TRTCM_METER_MODE);
++		if (err)
++			return err;
++		if (!enable)
++			continue;
++
++		err = airoha_qdma_set_trtcm_token_bucket(qdma, channel,
++							 REG_EGRESS_TRTCM_CFG,
++							 mode, rate,
++							 bucket_size);
++		if (err)
++			return err;
++	}
++
++	return 0;
+ }
+ 
+ static int airoha_qdma_set_tx_rate_limit(struct net_device *netdev,
+@@ -3721,6 +4402,51 @@
+ 	.ndo_setup_tc		= airoha_dev_tc_setup,
+ };
+ 
++struct airoha_gdm_dev *airoha_gdm_from_netdev(struct net_device *netdev)
++{
++	if (!netdev || netdev->netdev_ops != &airoha_netdev_ops)
++		return NULL;
++
++	return netdev_priv(netdev);
++}
++
++static int
++airoha_ethtool_get_link_ext_state(struct net_device *netdev,
++				  struct ethtool_link_ext_state_info *info)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++
++	if (test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags) &&
++	    dev->xpon_netlink)
++		return xpon_ethtool_get_link_ext_state(dev->xpon_netlink, info);
++	return -ENODATA;
++}
++
++static int airoha_ethtool_get_module_info(struct net_device *netdev,
++					  struct ethtool_modinfo *modinfo)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++
++	if (test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags) &&
++	    dev->xpon_netlink)
++		return xpon_ethtool_get_module_info(dev->xpon_netlink, modinfo);
++	return -EOPNOTSUPP;
++}
++
++static int
++airoha_ethtool_get_module_eeprom_by_page(struct net_device *netdev,
++					 const struct ethtool_module_eeprom *page,
++					 struct netlink_ext_ack *extack)
++{
++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
++
++	if (test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags) &&
++	    dev->xpon_netlink)
++		return xpon_ethtool_get_module_eeprom_by_page(dev->xpon_netlink,
++							      page, extack);
++	return -EOPNOTSUPP;
++}
++
+ static const struct ethtool_ops airoha_ethtool_ops = {
+ 	.get_drvinfo		= airoha_ethtool_get_drvinfo,
+ 	.get_eth_mac_stats      = airoha_ethtool_get_mac_stats,
+@@ -3728,6 +4454,9 @@
+ 	.get_link_ksettings	= airoha_ethtool_get_link_ksettings,
+ 	.set_link_ksettings	= airoha_ethtool_set_link_ksettings,
+ 	.get_link		= ethtool_op_get_link,
++	.get_link_ext_state	= airoha_ethtool_get_link_ext_state,
++	.get_module_info	= airoha_ethtool_get_module_info,
++	.get_module_eeprom_by_page = airoha_ethtool_get_module_eeprom_by_page,
+ };
+ 
+ static int airoha_metadata_dst_alloc(struct airoha_gdm_port *port)
+@@ -3892,9 +4621,15 @@
+ 	 * GDM1 only supports internal for Embedded Switch
+ 	 * and doesn't require a PCS.
+ 	 */
+-	if (port->id == AIROHA_GDM1_IDX) {
++	if (phy_mode == PHY_INTERFACE_MODE_INTERNAL ||
++	    port->id == AIROHA_GDM1_IDX) {
+ 		config->mac_capabilities = MAC_ASYM_PAUSE | MAC_SYM_PAUSE |
+ 					   MAC_10000FD;
++		if (port->id == AIROHA_GDM2_IDX)
++			config->mac_capabilities = MAC_ASYM_PAUSE | MAC_SYM_PAUSE |
++						   MAC_10 | MAC_100 | MAC_1000 |
++						   MAC_2500FD | MAC_5000FD |
++						   MAC_10000FD;
+ 
+ 		__set_bit(PHY_INTERFACE_MODE_INTERNAL,
+ 			  config->supported_interfaces);
+@@ -3933,7 +4668,8 @@
+ 
+ static int airoha_alloc_gdm_device(struct airoha_eth *eth,
+ 				   struct airoha_gdm_port *port,
+-				   int nbq, struct device_node *np)
++				   int nbq, struct device_node *np,
++				   enum airoha_gdm_mode gdm_mode)
+ {
+ 	struct net_device *netdev;
+ 	struct airoha_gdm_dev *dev;
+@@ -3947,6 +4683,8 @@
+ 		dev_err(eth->dev, "alloc_etherdev failed\n");
+ 		return -ENOMEM;
+ 	}
++	if (gdm_mode == AIROHA_GDM_MODE_XPON)
++		strscpy(netdev->name, "pon%d", sizeof(netdev->name));
+ 
+ 	netdev->netdev_ops = &airoha_netdev_ops;
+ 	netdev->ethtool_ops = &airoha_ethtool_ops;
+@@ -3955,6 +4693,11 @@
+ 	netdev->hw_features = AIROHA_HW_FEATURES | NETIF_F_LRO;
+ 	netdev->features |= AIROHA_HW_FEATURES;
+ 	netdev->vlan_features = AIROHA_HW_FEATURES;
++	if (gdm_mode == AIROHA_GDM_MODE_XPON) {
++		netdev->hw_features &= ~AIROHA_XPON_TX_OFFLOAD_FEATURES;
++		netdev->features &= ~AIROHA_XPON_TX_OFFLOAD_FEATURES;
++		netdev->vlan_features &= ~AIROHA_XPON_TX_OFFLOAD_FEATURES;
++	}
+ 	SET_NETDEV_DEV(netdev, eth->dev);
+ 
+ 	/* reserve hw queues for HTB offloading */
+@@ -3992,6 +4735,12 @@
+ 	dev->port = port;
+ 	dev->eth = eth;
+ 	dev->nbq = nbq;
++	dev->mode = gdm_mode;
++	dev->fport = port->id;
++	mutex_init(&dev->xpon_lock);
++	spin_lock_init(&dev->xpon_txq_lock);
++	spin_lock_init(&dev->xpon_state_lock);
++	spin_lock_init(&dev->xpon_service_lock);
+ 	port->devs[index] = dev;
+ 
+ 	return airoha_setup_phylink(netdev);
+@@ -4038,7 +4787,57 @@
+ 
+ 	/* Default nbq value to ensure backward compatibility */
+ 	nbq = id == AIROHA_GDM3_IDX && airoha_is_7581(eth) ? 4 : 0;
++
++	if (id == AIROHA_GDM2_IDX) {
++		int enableds = 0;
++
++		for_each_child_of_node(np, node) {
++			if (!of_device_is_available(node))
++				continue;
++			if (of_device_is_compatible(node, "airoha,eth-port") ||
++			    of_device_is_compatible(node, "airoha,eth-pon"))
++				enableds++;
++		}
++
++		if (enableds >= 2) {
++			dev_err(eth->dev, "more than one node enabled in gdm2 (enableds %d)\n",
++				enableds);
++			return -EINVAL;
++		}
++		if (!enableds) {
++			if (of_device_is_compatible(np, "airoha,eth-pon"))
++				return airoha_alloc_gdm_device(eth, port, nbq,
++							       np,
++							       AIROHA_GDM_MODE_XPON);
++			if (of_device_is_compatible(np, "airoha,eth-port"))
++				return airoha_alloc_gdm_device(eth, port, nbq,
++							       np,
++							       AIROHA_GDM_MODE_ETHERNET);
++			return 0;
++		}
++
++		for_each_child_of_node(np, node) {
++			if (!of_device_is_available(node))
++				continue;
++			if (of_device_is_compatible(node, "airoha,eth-pon")) {
++				err = airoha_alloc_gdm_device(eth, port, nbq,
++							      node,
++							      AIROHA_GDM_MODE_XPON);
++				of_node_put(node);
++				return err;
++			}
++			if (of_device_is_compatible(node, "airoha,eth-port")) {
++				err = airoha_alloc_gdm_device(eth, port, nbq,
++							      node,
++							      AIROHA_GDM_MODE_ETHERNET);
++				of_node_put(node);
++				return err;
++			}
++		}
+ 
++		return 0;
++	}
++
+ 	for_each_child_of_node(np, node) {
+ 		/* Multiple external serdes connected to the FE GDM port via an
+ 		 * external arbiter.
+@@ -4067,31 +4866,35 @@
+ 			return err;
+ 		}
+ 
+-		err = airoha_alloc_gdm_device(eth, port, nbq, node);
++		err = airoha_alloc_gdm_device(eth, port, nbq, node,
++					      AIROHA_GDM_MODE_ETHERNET);
+ 		if (err) {
+ 			of_node_put(node);
+ 			return err;
+ 		}
+ 	}
+ 
+-	return !d ? airoha_alloc_gdm_device(eth, port, nbq, np) : 0;
++	return !d ? airoha_alloc_gdm_device(eth, port, nbq, np,
++					    AIROHA_GDM_MODE_ETHERNET) : 0;
+ }
+ 
+ static int airoha_register_gdm_devices(struct airoha_eth *eth)
+ {
++	struct airoha_gdm_port *port;
++	struct airoha_gdm_dev *dev;
+ 	int i;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(eth->ports); i++) {
+-		struct airoha_gdm_port *port = eth->ports[i];
+ 		int j;
+ 
++		port = eth->ports[i];
+ 		if (!port)
+ 			continue;
+ 
+ 		for (j = 0; j < ARRAY_SIZE(port->devs); j++) {
+-			struct airoha_gdm_dev *dev = port->devs[j];
+ 			int err;
+ 
++			dev = port->devs[j];
+ 			if (!dev)
+ 				continue;
+ 
+@@ -4103,6 +4906,14 @@
+ 
+ 	set_bit(DEV_STATE_REGISTERED, &eth->state);
+ 
++	port = eth->ports[AIROHA_GDM2_IDX - 1];
++	if (!port || !port->devs[0])
++		return 0;
++
++	dev = port->devs[0];
++	if (dev->mode == AIROHA_GDM_MODE_XPON)
++		return airoha_eth_attach_xpon(eth, dev, netdev_from_priv(dev));
++
+ 	return 0;
+ }
+ 
+@@ -4240,11 +5051,28 @@
+ 	return err;
+ }
+ 
++static void airoha_shutdown(struct platform_device *pdev)
++{
++	struct airoha_eth *eth = platform_get_drvdata(pdev);
++
++	if (eth)
++		airoha_xpon_shutdown_hw(eth);
++}
++
+ static void airoha_remove(struct platform_device *pdev)
+ {
+ 	struct airoha_eth *eth = platform_get_drvdata(pdev);
++	struct airoha_gdm_port *gdm2_port;
+ 	int i;
+ 
++	airoha_xpon_del_hw(eth);
++	gdm2_port = eth->ports[AIROHA_GDM2_IDX - 1];
++	if (gdm2_port && gdm2_port->devs[0] &&
++	    gdm2_port->devs[0]->xpon_netlink) {
++		xpon_netdev_detach(gdm2_port->devs[0]->xpon_netlink);
++		gdm2_port->devs[0]->xpon_netlink = NULL;
++	}
++
+ 	for (i = 0; i < ARRAY_SIZE(eth->qdma); i++) {
+ 		airoha_qdma_stop_napi(&eth->qdma[i]);
+ 		airoha_qdma_tx_cleanup(&eth->qdma[i]);
+@@ -4446,6 +5274,8 @@
+ 	.xsi_rsts_names = en7581_xsi_rsts_names,
+ 	.num_xsi_rsts = ARRAY_SIZE(en7581_xsi_rsts_names),
+ 	.num_ppe = 2,
++	.rx_ring = AIROHA_NUM_RX_RING,
++	.gpon_metadata = true,
+ 	.ops = {
+ 		.get_sport = airoha_en7581_get_sport,
+ 		.get_vip_port = airoha_en7581_get_vip_port,
+@@ -4475,6 +5305,7 @@
+ static struct platform_driver airoha_driver = {
+ 	.probe = airoha_probe,
+ 	.remove = airoha_remove,
++	.shutdown = airoha_shutdown,
+ 	.driver = {
+ 		.name = KBUILD_MODNAME,
+ 		.of_match_table = of_airoha_match,
