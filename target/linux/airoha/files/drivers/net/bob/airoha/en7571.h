@@ -18,6 +18,7 @@
 #ifndef _EN7571_H
 #define _EN7571_H
 
+#include <linux/atomic.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
@@ -25,8 +26,8 @@
 #include "airoha_lddla.h"
 #include "en7571_regs.h"
 
-/* Driver version reported in diagnostics. */
-#define EN7571_VERSION			3
+/* Driver version reported in diagnostics (matches vendor E3-patched v11). */
+#define EN7571_VERSION			11
 #define EN7571_DEFAULT_FW		"airoha/en7571_bob.bin"
 
 /*
@@ -51,11 +52,13 @@ struct en7571_priv {
 	int internal_ddmi;	/* 0=off, 1=on, 2=fast */
 	int fast_ddmi;		/* sample all DDMI every tick (not round-robin) */
 	int ver;		/* silicon revision (2 = rev 2) */
+	int sys_mode;		/* 0 = E3-patched open-loop O5, 1 = legacy DCL */
+	int pav_loop;		/* 1 = run 1 Hz SW Pavg loop while in O5 */
 	int kt;			/* EN7571_KT_* temperature-compensation mode */
+	int erc;		/* ERC mode enabled (flash 0x060 != erased) */
 	int scl;		/* single-closed-loop mode (flash LOOP_SEL=1) */
 	int dol;		/* open-loop / LUT mode (flash LOOP_SEL=2) */
 	int cross;		/* use the rev-2 MBI cross-Imod fast path */
-	u32 mbi_delay;		/* cross-Imod MBI settle delay (us), flash 0x060 */
 	int pattern_enabled;	/* calibration pattern is being transmitted */
 
 	/* --- Calibration / measurement (fixed-point) --- */
@@ -95,6 +98,22 @@ struct en7571_priv {
 
 	u32 t_apd;		/* APD update interval (s) */
 
+	/* TX safety / rogue-ONU recovery accounting. */
+	u32 tx_high_power_streak;
+	u32 tx_high_bias_streak;
+	u32 rogue_rearm_count;
+
+	/* --- E3-patched O5 open-loop tracking --- */
+	bool traffic_up;	/* operational PON traffic state from net/xpon */
+	atomic_t traffic_dropped; /* latches transient drops between 1 Hz ticks */
+	bool link_up_state;	/* true while DCL is held in O5 open-loop */
+	u8 link_up_settle;	/* 1 Hz settle ticks before latching O5 DACs */
+	u32 ibias_linkup_now;
+	u32 imod_linkup_now;
+	s32 iav_linkup_now;
+	u32 cross_cnt_ibias;
+	u32 cross_cnt_imod;
+
 	/* Free-running 1 Hz tick counter. */
 	u32 cnt;
 };
@@ -121,16 +140,17 @@ u32 en7571_pwradc_get(struct en7571_priv *priv);
 
 /* --- Tx path / power-control loop (en7571_txrx.c) --- */
 void en7571_7571_enable(struct en7571_priv *priv);
-void en7571_safe_reset(struct en7571_priv *priv);
-void en7571_dcl_start(struct en7571_priv *priv);
-void en7571_dcl_stop(struct en7571_priv *priv);
-void en7571_reg_init(struct en7571_priv *priv);
+int en7571_safe_reset(struct en7571_priv *priv);
+int en7571_dcl_start(struct en7571_priv *priv);
+int en7571_dcl_stop(struct en7571_priv *priv);
+int en7571_quiesce(struct en7571_priv *priv, const char *reason);
+int en7571_reg_init(struct en7571_priv *priv);
 void en7571_force_mode(struct en7571_priv *priv);
 void en7571_auto_lock_mode(struct en7571_priv *priv);
 void en7571_mpdh_stepsize(struct en7571_priv *priv, bool enable);
 void en7571_burst_ctrl(struct en7571_priv *priv);
 void en7571_t1delay_setting(struct en7571_priv *priv, bool enable);
-void en7571_link_reg(struct en7571_priv *priv, bool enable);
+int en7571_link_reg(struct en7571_priv *priv, bool enable);
 void en7571_single_cl_mode(struct en7571_priv *priv);
 void en7571_open_loop_mode(struct en7571_priv *priv, bool enable);
 void en7571_lut_recover(struct en7571_priv *priv);
@@ -139,11 +159,12 @@ void en7571_cdr(struct en7571_priv *priv, bool enable);
 void en7571_load_tx_cal_data(struct en7571_priv *priv);
 void en7571_tgen_recall(struct en7571_priv *priv);
 int en7571_tgen_calibrate(struct en7571_priv *priv);
+u8 en7571_default_t0t1_delay(struct en7571_priv *priv);
 void en7571_set_t0t1_delay(struct en7571_priv *priv, u8 delay);
 void en7571_apd_init(struct en7571_priv *priv);
 void en7571_apd_control(struct en7571_priv *priv);
 void en7571_apd_write(struct en7571_priv *priv, u8 code);
-void en7571_rogue_clear(struct en7571_priv *priv);
+int en7571_rogue_clear(struct en7571_priv *priv);
 void en7571_tx_alarms(struct en7571_priv *priv);
 u32 en7571_info(struct en7571_priv *priv, u8 select);
 
@@ -173,6 +194,11 @@ void en7571_swkt(struct en7571_priv *priv);
 void en7571_change_imod(struct en7571_priv *priv, u32 v);
 void en7571_change_ibias(struct en7571_priv *priv, u32 v);
 void en7571_cross_imod(struct en7571_priv *priv, u32 v);
+void en7571_cross_ibias(struct en7571_priv *priv, u32 v);
 void en7571_change_mpdh(struct en7571_priv *priv, u32 v);
+void en7571_closeloop_reset(struct en7571_priv *priv);
+void en7571_is_link_status_change(struct en7571_priv *priv);
+void en7571_pavg_close_loop(struct en7571_priv *priv);
+void en7571_opkt(struct en7571_priv *priv);
 
 #endif /* _EN7571_H */

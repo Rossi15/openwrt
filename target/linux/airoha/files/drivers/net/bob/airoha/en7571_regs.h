@@ -298,7 +298,7 @@
 #define EN7571_FL_DDMI_RX_P2		0x054
 #define EN7571_FL_DDMI_RX_P3		0x058
 #define EN7571_FL_DDMI_RX_ALG_SEL	0x05c	/* 0xfffffff1 = conic Rx fit (unused) */
-#define EN7571_FL_MBI_DELAY		0x060	/* LDD/MBI parameter (cross-Imod udelay) */
+#define EN7571_FL_ERC_SWITCH		0x060	/* != erased: ERC mode (disables KT) */
 #define EN7571_FL_KT			0x064	/* [15:0]=factor_HT, [31:16]=factor_LT */
 #define EN7571_FL_KT_SWITCH		0x068	/* 2=inverse, 3=enhanced */
 #define EN7571_FL_CRS			0x06c	/* 0=disable cross-Imod MBI path */
@@ -384,7 +384,12 @@
 
 /* SW temperature-compensation loop. */
 #define EN7571_SWKT_IMOD_EPISODE	0x02e	/* Imod dead-band */
-#define EN7571_SWKT_PERIOD		10	/* KT loop period (s) */
+#define EN7571_SWKT_PERIOD		10	/* legacy KT loop period (s) */
+#define EN7571_OPKT_PERIOD		30	/* E3-patched OPKT / LUT period (s) */
+#define EN7571_DAC_MAX			0xf7f	/* open-loop DAC upper clamp */
+#define EN7571_IBIAS_HYS_PAV_DELTA	0x0f	/* Pav hysteresis across Ibias MSB */
+#define EN7571_IMOD_HYS_LSB_LOW		0x10	/* Imod hysteresis going up across MSB */
+#define EN7571_IMOD_HYS_LSB_HIGH	0xf0	/* Imod hysteresis going down across MSB */
 
 /* Alarm thresholds (SFF-8472 word units). */
 #define EN7571_TX_PWR_LOW_THLD		0x2710	/* 0.0 dBm   (0.1 uW units) */

@@ -76,6 +76,20 @@ static bool omci_should_fake_result(const struct xpon_omci_ctx *ctx,
 	       !!(ctx->profile_quirks & OMCI_OLT_QUIRK_FAKE_UNSUPPORTED_OK);
 }
 
+/*
+ * The CTC vendor MEs exist only while the CTC extension is on. With it off,
+ * answer them as unknown MEs, as an ONU without CTC support does. An
+ * "unknown instance" or a faked OK says the ONU knows the class.
+ */
+static bool omci_ctc_hidden(const struct xpon_omci_ctx *ctx, u16 class_id)
+{
+	const struct omci_me_class_desc *desc =
+		omci_find_class_profile(ctx->profile_effective, class_id);
+
+	return desc && (desc->flags & OMCI_ME_F_CTC) &&
+	       !READ_ONCE(ctx->xpon->cfg.ctc_extension);
+}
+
 static void omci_note_fake_response(struct xpon_omci_ctx *ctx, u8 mt,
 				    u16 class_id, u16 entity_id, u8 orig_rc,
 				    bool permissive, bool fake)
@@ -86,12 +100,12 @@ static void omci_note_fake_response(struct xpon_omci_ctx *ctx, u8 mt,
 	ctx->fake_responses++;
 	ctx->last_faked = true;
 	ctx->last_orig_rc = orig_rc;
-	dev_dbg(ctx->xpon->parent,
-		"xpon%u: OMCI fake OK: mt=%u class=%u(%s) inst=0x%04x orig_rc=%u (profile=%s fake=%u perm=%u)\n",
-		ctx->xpon->id, mt, class_id,
-		desc ? desc->name : "unknown", entity_id, orig_rc,
-		xpon_omci_profile_name(ctx->profile_effective),
-		fake, permissive);
+	dev_info_ratelimited(ctx->xpon->parent,
+			     "xpon%u: OMCI fake OK: mt=%u class=%u(%s) inst=0x%04x orig_rc=%u (profile=%s fake=%u perm=%u)\n",
+			     ctx->xpon->id, mt, class_id,
+			     desc ? desc->name : "unknown", entity_id, orig_rc,
+			     xpon_omci_profile_name(ctx->profile_effective),
+			     fake, permissive);
 }
 
 static void omci_send_ani_g_test_result(struct xpon_omci_ctx *ctx,
@@ -269,6 +283,12 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 		omci_mib_autodetect_veip_slot(ctx, mt, class_id, entity_id,
 					      content, content_len);
 
+	if (omci_ctc_hidden(ctx, class_id)) {
+		ctx->unsupported++;
+		*rc_out = OMCI_RC_UNKNOWN_ME;
+		goto respond;
+	}
+
 	switch (mt) {
 	case OMCI_MT_MIB_RESET:
 		mutex_unlock(&ctx->lock);
@@ -351,6 +371,7 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 				break;
 			}
 		}
+		obj->origin = OMCI_ME_ORIGIN_OLT;
 		obj->seeded = false;
 		omci_mib_apply_attrs(ctx, obj, 0xffff, content, content_len, true);
 		omci_bump_sync(ctx);
@@ -416,6 +437,8 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 			*rc_out = OMCI_RC_PROC_ERR;
 			break;
 		}
+		if (!obj->seeded && obj->origin == OMCI_ME_ORIGIN_DEFAULT)
+			obj->origin = OMCI_ME_ORIGIN_OLT;
 		omci_mib_apply_attrs(ctx, obj, mask, content + 2,
 				     content_len > 2 ? content_len - 2 : 0,
 				     false);
@@ -587,16 +610,25 @@ static void omci_handle_rx(struct xpon_device *xpon, struct sk_buff *skb,
 		break;
 	}
 
+respond:
 	if (mt != OMCI_MT_MIB_UPLOAD && mt != OMCI_MT_MIB_UPLOAD_NEXT &&
 	    mt != OMCI_MT_GET_ALL_ALARMS && *rc_out != OMCI_RC_OK) {
 		const struct omci_me_class_desc *err_desc =
 			omci_find_class_profile(ctx->profile_effective, class_id);
 
-		dev_dbg(xpon->parent,
-			"xpon%u: OMCI error rsp: mt=%u class=%u(%s) inst=0x%04x rc=%u\n",
-			xpon->id, mt, class_id,
-			err_desc ? err_desc->name : "unknown",
-			entity_id, *rc_out);
+		if (mt == OMCI_MT_CREATE || mt == OMCI_MT_SET ||
+		    mt == OMCI_MT_DELETE)
+			dev_warn_ratelimited(xpon->parent,
+					     "xpon%u: OMCI error rsp: mt=%u class=%u(%s) inst=0x%04x rc=%u\n",
+					     xpon->id, mt, class_id,
+					     err_desc ? err_desc->name : "unknown",
+					     entity_id, *rc_out);
+		else
+			dev_dbg(xpon->parent,
+				"xpon%u: OMCI error rsp: mt=%u class=%u(%s) inst=0x%04x rc=%u\n",
+				xpon->id, mt, class_id,
+				err_desc ? err_desc->name : "unknown",
+				entity_id, *rc_out);
 	}
 
 	if (extended) {
@@ -816,13 +848,13 @@ int xpon_omci_send_dying_gasp(struct xpon_device *xpon)
 	if (!up)
 		return -ENETDOWN;
 
-	/* Autonomous ONU-G Alarm notification (TID=0, MT=16, ME=256/0, bit 0 = power) */
+	/* Autonomous ONU-G Alarm notification (TID=0, MT=16, ME=256/0) */
 	put_unaligned_be16(0, &pdu[0]);
 	pdu[2] = OMCI_MT_ALARM;
 	pdu[3] = XPON_OMCI_BASELINE_DEV_ID;
 	put_unaligned_be16(OMCI_ME_ONU_G, &pdu[4]);
 	put_unaligned_be16(0, &pdu[6]);
-	pdu[8] = BIT(7); /* Alarm 0: Equipment/Powering alarm */
+	pdu[8] = BIT(0); /* alarm 7, dying gasp: alarm 0 is the top bit (G.988 9.1.1) */
 	pdu[43] = 0x28;
 
 	omci_send_pdu(ctx, pdu, sizeof(pdu), omcc_gem_port, false, false, 0);

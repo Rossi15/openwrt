@@ -614,12 +614,39 @@ static int airoha_lddla_bob_get_state(struct bob_device *bob,
 
 	memset(state, 0, sizeof(*state));
 	state->present = true;
-	state->ready = true;
 	state->calibrated = lddla->bob_valid;
 	state->valid = BOB_STATE_F_PRESENT | BOB_STATE_F_READY |
 		       BOB_STATE_F_CALIBRATED;
 
+	if (lddla->ops->tx_enable) {
+		state->ready = lddla->ready && lddla->bob_valid &&
+			       !lddla->tx_fault_latched;
+		state->tx_enabled = lddla->tx_enabled;
+		state->tx_fault = lddla->tx_fault_latched;
+		state->valid |= BOB_STATE_F_TX_ENABLED | BOB_STATE_F_TX_FAULT;
+	} else {
+		state->ready = true;
+	}
+
 	return 0;
+}
+
+static int airoha_lddla_bob_tx_enable(struct bob_device *bob, bool enable)
+{
+	struct airoha_lddla *lddla = bob_get_drvdata(bob);
+	int ret;
+
+	if (!lddla || !lddla->ops->tx_enable)
+		return -EOPNOTSUPP;
+
+	ret = lddla_lock_ms(lddla, LDDLA_BRINGUP_LOCK_MS);
+	if (ret)
+		return ret;
+
+	ret = lddla->ops->tx_enable(lddla, enable);
+	mutex_unlock(&lddla->lock);
+
+	return ret;
 }
 
 static int airoha_lddla_bob_tx_rearm(struct bob_device *bob)
@@ -658,12 +685,25 @@ static int airoha_lddla_bob_tx_timing_calibrate(struct bob_device *bob)
 	return ret;
 }
 
+static int airoha_lddla_bob_set_link_state(struct bob_device *bob, bool up)
+{
+	struct airoha_lddla *lddla = bob_get_drvdata(bob);
+
+	if (!lddla || !lddla->ops->set_link_state)
+		return -EOPNOTSUPP;
+
+	lddla->ops->set_link_state(lddla, up);
+	return 0;
+}
+
 static const struct bob_ops airoha_lddla_bob_ops = {
 	.set_mode = airoha_lddla_bob_set_mode,
 	.get_telemetry = airoha_lddla_bob_get_telemetry,
 	.get_state = airoha_lddla_bob_get_state,
+	.tx_enable = airoha_lddla_bob_tx_enable,
 	.tx_rearm = airoha_lddla_bob_tx_rearm,
 	.tx_timing_calibrate = airoha_lddla_bob_tx_timing_calibrate,
+	.set_link_state = airoha_lddla_bob_set_link_state,
 };
 
 static struct airoha_lddla *airoha_lddla_from_frontend_dev(struct device *dev)

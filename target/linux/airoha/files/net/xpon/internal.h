@@ -133,6 +133,7 @@ struct xpon_ploam_state {
 	struct gpon_ploam_msg dedup_prev;
 	bool dedup_prev_valid;
 	u8 dedup_same_cnt;
+	u8 rei_seq;
 	u8 xgs_reg_seq;
 	bool xgs_keys_ready;
 	bool tx_gate_enabled;
@@ -140,6 +141,12 @@ struct xpon_ploam_state {
 	u32 bob_armed_seq;
 	struct delayed_work to1_work;
 	struct delayed_work to2_work;
+	/* upstream held dark in O7 until hold_work ends it */
+	struct delayed_work hold_work;
+	bool hold;
+	bool identity_hold;	/* setting the serial ends it too */
+	unsigned long o5_since;
+	u8 quick_deacts;
 };
 
 struct xpon_config {
@@ -204,6 +211,7 @@ struct xpon_device {
 	struct work_struct reconcile_work;
 	bool hw_started;
 	bool mode_selected;
+	bool bob_traffic_up;
 
 	/* 1:1 Config */
 	struct mutex cfg_lock;
@@ -234,6 +242,13 @@ struct xpon_device {
 	struct work_struct notify_work;
 	struct work_struct dying_gasp_work;
 	struct blocking_notifier_head notifier;
+
+	/* Registration watchdog: light present, no registration */
+	struct delayed_work regwd_work;
+	unsigned int regwd_stuck_s;
+	unsigned int regwd_limit_s;
+	u32 regwd_restarts;
+	bool regwd_retry;	/* a restart failed to start again */
 
 	/* LEDs */
 	struct led_classdev *pon_led;
@@ -374,6 +389,7 @@ void xpon_ploam_init(struct xpon_device *xpon);
 void xpon_ploam_cleanup(struct xpon_device *xpon);
 void xpon_ploam_start(struct xpon_device *xpon, bool is_xgs);
 void xpon_ploam_stop(struct xpon_device *xpon);
+void xpon_ploam_serial_set(struct xpon_device *xpon);
 void xpon_ploam_get_status(struct xpon_device *xpon,
 			   struct xpon_ploam_status *st);
 void xpon_ploam_sync_tx_rearm(struct xpon_device *xpon);
@@ -397,7 +413,7 @@ int xpon_omci_mib_set(struct xpon_device *xpon, u16 class_id, u16 entity_id,
 int xpon_omci_mib_del(struct xpon_device *xpon, u16 class_id, u16 entity_id);
 void xpon_omci_mib_reset(struct xpon_device *xpon);
 int xpon_omci_send_dying_gasp(struct xpon_device *xpon);
-ssize_t xpon_omci_mib_dump_text(struct xpon_device *xpon, char *buf, size_t len);
+char *xpon_omci_mib_dump_text(struct xpon_device *xpon, bool rules, size_t *len);
 int xpon_omci_ctl_cmd(struct xpon_device *xpon, const char *cmd);
 #else
 static inline int xpon_omci_init(struct xpon_device *xpon) { return 0; }
@@ -419,7 +435,7 @@ static inline int xpon_omci_mib_set(struct xpon_device *xpon, u16 c, u16 e,
 static inline int xpon_omci_mib_del(struct xpon_device *xpon, u16 c, u16 e) { return -EOPNOTSUPP; }
 static inline void xpon_omci_mib_reset(struct xpon_device *xpon) {}
 static inline int xpon_omci_send_dying_gasp(struct xpon_device *xpon) { return -EOPNOTSUPP; }
-static inline ssize_t xpon_omci_mib_dump_text(struct xpon_device *xpon, char *b, size_t l) { return 0; }
+static inline char *xpon_omci_mib_dump_text(struct xpon_device *xpon, bool r, size_t *l) { *l = 0; return NULL; }
 static inline int xpon_omci_ctl_cmd(struct xpon_device *xpon, const char *c) { return -EOPNOTSUPP; }
 #endif
 

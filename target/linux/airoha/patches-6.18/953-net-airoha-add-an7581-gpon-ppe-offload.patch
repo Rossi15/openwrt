@@ -1,0 +1,1158 @@
+--- a/drivers/net/ethernet/airoha/airoha_eth.c	2026-12-19 23:48:39
++++ b/drivers/net/ethernet/airoha/airoha_eth.c	2026-12-25 16:47:43
+@@ -1352,9 +1352,17 @@
+ 				     PKT_HASH_TYPE_L4);
+ 
+ 		reason = FIELD_GET(AIROHA_RXD4_PPE_CPU_REASON, msg1);
+-		if (reason == PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED)
+-			airoha_ppe_check_skb(&eth->ppe->dev, q->skb, hash,
+-					     false);
++		if (reason == PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED) {
++			u16 ingress_gem = AIROHA_PPE_RX_GEM_NONE;
++
++			if (eth->soc->gpon_metadata &&
++			    test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags) &&
++			    airoha_xpon_mode_is_itu(READ_ONCE(dev->xpon_mode)))
++				ingress_gem = FIELD_GET(EN7523_QDMA_ETH_RXMSG_GEM_MASK,
++							msg0);
++			airoha_ppe_check_xpon_skb(&eth->ppe->dev, q->skb, hash,
++						  ingress_gem);
++		}
+ 
+ 		if (eth->soc->gpon_metadata &&
+ 		    test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags)) {
+--- a/drivers/net/ethernet/airoha/airoha_eth.h	2026-12-20 14:27:57
++++ b/drivers/net/ethernet/airoha/airoha_eth.h	2026-12-25 16:47:43
+@@ -538,6 +538,7 @@
+ 		struct {
+ 			u16 id;
+ 			__be16 proto;
++			u8 prio;
+ 		} hdr[2];
+ 		u8 num;
+ 	} vlan;
+@@ -553,6 +554,27 @@
+ 	FLOW_TYPE_L2_SUBFLOW,
+ };
+ 
++#define AIROHA_PPE_RX_GEM_NONE			0xffff
++
++struct airoha_ppe_vlan_path {
++	bool ingress_xpon;
++	bool egress_xpon;
++	bool match_tagged;
++	bool output_tagged;
++	bool output_dsa;
++	bool bridge_preserve;
++	bool logical_vlan_pop;
++	__be16 match_tpid;
++	__be16 output_tpid;
++	u16 match_tci;
++	u16 match_mask;
++	u16 output_tci;
++	u16 ingress_gem;
++	u16 egress_gem;
++	int ingress_vlan_ifindex;
++	int ingress_lower_ifindex;
++};
++
+ struct airoha_flow_table_entry {
+ 	union {
+ 		struct hlist_node list; /* PPE L3 flow entry */
+@@ -566,6 +588,7 @@
+ 	u32 hash;
+ 
+ 	struct airoha_foe_stats64 stats;
++	struct airoha_ppe_vlan_path vlan_path;
+ 	enum airoha_flow_entry_type type;
+ 
+ 	struct rhash_head node;
+@@ -888,6 +911,7 @@
+ 	struct airoha_gdm_port *ports[AIROHA_MAX_NUM_GDM_PORTS];
+ 	struct airoha_xpon *xpon;
+ 	bool channel_retire;
++	bool xpon_vlan_updating;
+ };
+ 
+ u32 airoha_rr(void __iomem *base, u32 offset);
+@@ -1211,6 +1235,8 @@
+ bool airoha_ppe_is_enabled(struct airoha_eth *eth, int index);
+ void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+ 			  u16 hash, bool rx_wlan);
++void airoha_ppe_check_xpon_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
++			       u16 hash, u16 ingress_gem);
+ int airoha_ppe_setup_tc_block_cb(struct airoha_ppe_dev *dev, void *type_data);
+ int airoha_ppe_init(struct airoha_eth *eth);
+ void airoha_ppe_deinit(struct airoha_eth *eth);
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c	2026-12-19 23:47:04
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c	2026-12-25 17:49:19
+@@ -4,6 +4,7 @@
+  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
+  */
+ 
++#include <linux/if_vlan.h>
+ #include <linux/ip.h>
+ #include <linux/ipv6.h>
+ #include <linux/of_platform.h>
+@@ -343,6 +344,767 @@
+ 	br->src_mac_lo = get_unaligned_be32(eh->h_source + 2);
+ }
+ 
++#if IS_ENABLED(CONFIG_AIROHA_XPON)
++static struct airoha_gdm_dev *airoha_ppe_xpon_port(struct airoha_eth *eth)
++{
++	struct airoha_gdm_port *port = eth->ports[AIROHA_GDM2_IDX - 1];
++	struct airoha_gdm_dev *dev = port ? port->devs[0] : NULL;
++
++	if (!dev || !test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags) ||
++	    READ_ONCE(dev->xpon_mode) != XPON_TECH_GPON)
++		return NULL;
++
++	return dev;
++}
++
++static bool airoha_ppe_vlan_affected(const struct airoha_ppe_vlan_path *path)
++{
++	return path->ingress_xpon || path->egress_xpon;
++}
++
++/* Resolve the same cookie as the software TX path, before changing the VID. */
++static int airoha_ppe_vlan_tx(struct airoha_gdm_dev *dev, bool tagged,
++			      __be16 proto, u16 *tci, u16 wire_id,
++			      struct airoha_xpon_tx_info *info,
++			      struct xpon_vlan_rule *treatment)
++{
++	struct xpon_vlan_config config;
++	struct airoha_xpon_vlan_packet packet = {
++		.tpid[0] = proto, .tci[0] = *tci, .tags = tagged,
++	};
++	int ret, index;
++
++	memset(treatment, 0, sizeof(*treatment));
++	spin_lock_bh(&dev->xpon_service_lock);
++	ret = airoha_xpon_vlan_lookup_tags(&dev->xpon_vlans, &packet, wire_id,
++					   false, &config);
++	if (ret > 0 && config.upstream.drop)
++		ret = -EACCES;
++	if (ret > 0) {
++		index = airoha_xpon_find_cookie(&dev->xpon_services,
++						config.cookie);
++		if (index < 0 ||
++		    dev->xpon_services.rules[index].gem_port_id != config.wire_id) {
++			ret = -ENOENT;
++		} else {
++			const struct airoha_xpon_service_cfg *service;
++
++			service = &dev->xpon_services.rules[index];
++			*info = (struct airoha_xpon_tx_info) {
++				.gem_port_id = service->gem_port_id,
++				.tcont = service->tcont,
++				.queue = service->queue,
++			};
++			*treatment = config.upstream;
++			*tci = (*tci & ~treatment->new_tci_mask) |
++			       treatment->new_tci;
++		}
++	}
++	spin_unlock_bh(&dev->xpon_service_lock);
++
++	return ret;
++}
++
++static int airoha_ppe_vlan_device(struct airoha_eth *eth, struct net_device *dev,
++				  bool *xpon, u16 *gem)
++{
++	struct xpon_endpoint_config endpoint;
++	struct airoha_gdm_dev *gdm;
++	struct net_device *lower;
++
++	*xpon = false;
++	*gem = U16_MAX;
++	if (!dev)
++		return 0;
++
++	while (is_vlan_dev(dev))
++		dev = vlan_dev_real_dev(dev);
++
++	if (!xpon_endpoint_get_path(dev, &lower, &endpoint)) {
++		if (endpoint.type != XPON_ENDPOINT_GEM || !endpoint.enabled)
++			return -EOPNOTSUPP;
++		dev = lower;
++		*gem = endpoint.wire_id;
++	}
++	gdm = airoha_gdm_from_netdev(dev);
++	*xpon = gdm && gdm->eth == eth &&
++		gdm->port->id == AIROHA_GDM2_IDX && airoha_ppe_xpon_port(eth);
++
++	return 0;
++}
++
++/* A logical VLAN ingress has already consumed its tag in the network stack. */
++static int airoha_ppe_xpon_vlan_ingress(struct flow_rule *rule,
++					struct net_device *dev,
++					struct airoha_ppe_vlan_path *path)
++{
++	if (!path->ingress_xpon || !dev || !is_vlan_dev(dev))
++		return 0;
++
++#if IS_ENABLED(CONFIG_VLAN_8021Q)
++	if (is_vlan_dev(vlan_dev_priv(dev)->real_dev) ||
++	    vlan_dev_vlan_proto(dev) != htons(ETH_P_8021Q) ||
++	    flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_VLAN))
++		return -EOPNOTSUPP;
++
++	path->ingress_vlan_ifindex = dev->ifindex;
++	path->ingress_lower_ifindex = vlan_dev_priv(dev)->real_dev->ifindex;
++#else
++	return -EOPNOTSUPP;
++#endif
++	path->logical_vlan_pop = true;
++	path->match_tpid = vlan_dev_vlan_proto(dev);
++	path->match_tci = vlan_dev_vlan_id(dev);
++	path->match_mask = VLAN_VID_MASK;
++
++	return 0;
++}
++
++/* A redirect to a VLAN upper implies a tag even without a TC VLAN_PUSH. */
++static int airoha_ppe_xpon_vlan_egress(struct net_device *dev,
++				       struct airoha_ppe_vlan_path *path,
++				       int depth)
++{
++	if (!path->egress_xpon || !dev || !is_vlan_dev(dev))
++		return 0;
++
++	if (depth || path->output_tagged || is_vlan_dev(vlan_dev_real_dev(dev)) ||
++	    vlan_dev_vlan_proto(dev) != htons(ETH_P_8021Q))
++		return -EOPNOTSUPP;
++
++#if IS_ENABLED(CONFIG_VLAN_8021Q)
++	if (READ_ONCE(vlan_dev_priv(dev)->nr_egress_mappings))
++		return -EOPNOTSUPP;
++#endif
++	path->output_tagged = true;
++	path->output_tpid = vlan_dev_vlan_proto(dev);
++	path->output_tci = vlan_dev_vlan_id(dev);
++
++	return 0;
++}
++
++/* Normalize the TC output before composing it with the OMCI treatment. */
++static int airoha_ppe_vlan_path(struct airoha_eth *eth, struct flow_rule *rule,
++				struct net_device *odev, bool bridge,
++				struct airoha_ppe_vlan_path *path)
++{
++	struct flow_action_entry *act;
++	bool vlan_action = false;
++	int i, ret, depth;
++
++	memset(path, 0, sizeof(*path));
++	ret = airoha_ppe_vlan_device(eth, odev, &path->egress_xpon,
++				     &path->egress_gem);
++	if (ret)
++		return ret;
++
++	if (odev && flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META)) {
++		struct flow_match_meta match;
++		struct net_device *idev;
++
++		flow_rule_match_meta(rule, &match);
++		rcu_read_lock();
++		idev = dev_get_by_index_rcu(dev_net(odev),
++					    match.key->ingress_ifindex);
++		ret = airoha_ppe_vlan_device(eth, idev, &path->ingress_xpon,
++					     &path->ingress_gem);
++		if (!ret)
++			ret = airoha_ppe_xpon_vlan_ingress(rule, idev, path);
++		rcu_read_unlock();
++		if (ret)
++			return ret;
++	}
++	if (!airoha_ppe_vlan_affected(path))
++		return 0;
++
++	if (!eth->soc->gpon_metadata || !airoha_is(eth, 7581, 7583))
++		return -EOPNOTSUPP;
++
++	if (path->ingress_xpon && path->egress_xpon)
++		return -EOPNOTSUPP;
++
++	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CVLAN))
++		return -EOPNOTSUPP;
++
++	path->output_dsa = odev && dsa_user_dev_check(odev);
++	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_VLAN)) {
++		struct flow_match_vlan match;
++
++		flow_rule_match_vlan(rule, &match);
++		if (match.mask->vlan_id != VLAN_VID_MASK)
++			return -EOPNOTSUPP;
++
++		/* PCP is not part of the L3 hardware key. */
++		if (match.mask->vlan_priority)
++			return -EOPNOTSUPP;
++
++		path->match_tagged = true;
++		path->match_tpid = match.key->vlan_tpid ?: htons(ETH_P_8021Q);
++		path->match_tci = match.key->vlan_id |
++			FIELD_PREP(VLAN_PRIO_MASK, match.key->vlan_priority);
++		path->match_mask = VLAN_VID_MASK;
++	}
++	depth = path->match_tagged;
++	flow_action_for_each(i, act, &rule->action) {
++		switch (act->id) {
++		case FLOW_ACTION_VLAN_POP:
++			if (!depth) {
++				if (!path->ingress_xpon || vlan_action ||
++				    path->logical_vlan_pop)
++					return -EOPNOTSUPP;
++				path->logical_vlan_pop = true;
++				vlan_action = true;
++				path->output_tagged = false;
++				break;
++			}
++
++			depth--;
++			path->output_tagged = false;
++			vlan_action = true;
++			break;
++		case FLOW_ACTION_VLAN_PUSH:
++			if (depth)
++				return -EOPNOTSUPP;
++
++			depth++;
++			path->output_tagged = true;
++			path->output_tpid = act->vlan.proto;
++			path->output_tci = act->vlan.vid |
++				FIELD_PREP(VLAN_PRIO_MASK, act->vlan.prio);
++			vlan_action = true;
++			break;
++		default:
++			break;
++		}
++	}
++
++	if (bridge && !vlan_action && path->match_tagged) {
++		path->bridge_preserve = true;
++		path->output_tagged = true;
++		path->output_tpid = path->match_tpid;
++		path->output_tci = path->match_tci;
++	}
++
++	ret = airoha_ppe_xpon_vlan_egress(odev, path, depth);
++	if (ret)
++		return ret;
++
++	if (path->output_tagged && path->output_tpid != htons(ETH_P_8021Q))
++		return -EOPNOTSUPP;
++
++	return 0;
++}
++
++static int airoha_ppe_vlan_encode(struct airoha_foe_entry *entry,
++				  const struct airoha_ppe_vlan_path *path,
++				  u16 tci, bool keep_pcp,
++				  const struct airoha_xpon_tx_info *info)
++{
++	struct airoha_foe_mac_info_common *l2;
++	u32 *ib2, *data;
++	int type;
++
++	type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, entry->ib1);
++	if (type == PPE_PKT_TYPE_BRIDGE) {
++		l2 = &entry->bridge.l2.common;
++		ib2 = &entry->bridge.ib2;
++		data = &entry->bridge.data;
++	} else if (type >= PPE_PKT_TYPE_IPV6_ROUTE_3T) {
++		l2 = &entry->ipv6.l2;
++		ib2 = &entry->ipv6.ib2;
++		data = &entry->ipv6.data;
++	} else {
++		l2 = &entry->ipv4.l2.common;
++		ib2 = &entry->ipv4.ib2;
++		data = &entry->ipv4.data;
++	}
++
++	if (path->output_tagged) {
++		entry->ib1 &= ~(AIROHA_FOE_IB1_BIND_VLAN_LAYER |
++				AIROHA_FOE_IB1_BIND_VPM);
++		entry->ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_VLAN_LAYER, 1) |
++			      FIELD_PREP(AIROHA_FOE_IB1_BIND_VPM, 1);
++		l2->vlan1 = tci;
++	}
++
++	*ib2 &= ~AIROHA_FOE_IB2_PCP;
++	if (keep_pcp)
++		*ib2 |= AIROHA_FOE_IB2_PCP;
++
++	if (info) {
++		l2->etype = info->gem_port_id;
++		*data &= ~(AIROHA_FOE_CHANNEL | AIROHA_FOE_QID);
++		*data |= FIELD_PREP(AIROHA_FOE_CHANNEL, info->tcont) |
++			 FIELD_PREP(AIROHA_FOE_QID, info->queue);
++		*ib2 &= ~AIROHA_FOE_IB2_NBQ;
++		*ib2 |= FIELD_PREP(AIROHA_FOE_IB2_NBQ, info->tcont);
++	}
++
++	return 0;
++}
++
++/* Require a single hardware action for every PCP/DEI value of this flow. */
++static int airoha_ppe_vlan_rewrite(struct airoha_gdm_dev *port,
++				   struct airoha_ppe_vlan_path *path,
++				   struct airoha_xpon_tx_info *info,
++				   u16 *output, bool *keep_pcp)
++{
++	const u16 pbits = VLAN_PRIO_MASK | VLAN_CFI_MASK;
++	struct xpon_vlan_rule treatment;
++	struct airoha_xpon_tx_info first = {};
++	bool preserve = true, constant = true;
++	u16 values[16];
++	int i, ret;
++
++	for (i = 0; i < (path->bridge_preserve ? 16 : 1); i++) {
++		struct airoha_xpon_tx_info candidate = {};
++		u16 input = path->bridge_preserve ?
++			    (path->output_tci & ~pbits) | (i << (VLAN_PRIO_SHIFT - 1)) :
++			    path->output_tci;
++
++		values[i] = input;
++		ret = airoha_ppe_vlan_tx(port, path->output_tagged,
++					 path->output_tpid, &values[i],
++					 path->egress_gem, &candidate,
++					 &treatment);
++		if (ret < 0)
++			return ret;
++
++		if (!ret) {
++			if (path->egress_gem != U16_MAX) {
++				candidate = *info;
++			} else {
++				struct net_device *netdev = netdev_from_priv(port);
++				bool tagged = path->output_tagged;
++				u16 vid = input & VLAN_VID_MASK;
++				u8 pcp = FIELD_GET(VLAN_PRIO_MASK, input);
++
++				ret = airoha_eth_xpon_get_tx_info(netdev, tagged,
++								  vid, tagged,
++								  pcp, &candidate);
++				if (ret)
++					return ret;
++			}
++		}
++
++		if (treatment.new_tpid && treatment.new_tpid != htons(ETH_P_8021Q))
++			return -EOPNOTSUPP;
++
++		if (!i)
++			first = candidate;
++		else if (candidate.gem_port_id != first.gem_port_id ||
++			 candidate.tcont != first.tcont ||
++			 candidate.queue != first.queue ||
++			 ((values[i] ^ values[0]) & VLAN_VID_MASK))
++			return -EOPNOTSUPP;
++
++		preserve &= !((values[i] ^ input) & pbits);
++		constant &= !((values[i] ^ values[0]) & pbits);
++	}
++
++	if (path->bridge_preserve && !preserve && !constant)
++		return -EOPNOTSUPP;
++
++	if (first.oam || first.tag || first.gem_port_id >= 4096 ||
++	    first.tcont >= 32 || first.queue >= 8)
++		return -EOPNOTSUPP;
++
++	*keep_pcp = path->bridge_preserve && preserve;
++	*output = values[0];
++	*info = first;
++
++	return 0;
++}
++
++static int airoha_ppe_vlan_read(struct sk_buff *skb, __be16 *proto, u16 *tci)
++{
++	struct vlan_ethhdr buffer;
++	const struct vlan_ethhdr *vh;
++	int offset = skb_mac_header_was_set(skb) ? skb_mac_offset(skb) : 0;
++
++	vh = skb_header_pointer(skb, offset, ETH_HLEN, &buffer);
++	if (!vh)
++		return -EINVAL;
++
++	if (skb_vlan_tag_present(skb)) {
++		if (eth_type_vlan(vh->h_vlan_proto))
++			return -EOPNOTSUPP;
++
++		*proto = skb->vlan_proto;
++		*tci = skb_vlan_tag_get(skb);
++
++		return 1;
++	}
++
++	if (!eth_type_vlan(vh->h_vlan_proto))
++		return 0;
++
++	vh = skb_header_pointer(skb, offset, VLAN_ETH_HLEN, &buffer);
++	if (!vh)
++		return -EINVAL;
++
++	if (eth_type_vlan(vh->h_vlan_encapsulated_proto))
++		return -EOPNOTSUPP;
++
++	*proto = vh->h_vlan_proto;
++	*tci = ntohs(vh->h_vlan_TCI);
++
++	return 1;
++}
++
++/* Validate the VLAN upper recorded by the flow, not just the physical GDM. */
++static bool
++airoha_ppe_xpon_ingress_vlan_valid(const struct airoha_ppe_vlan_path *path,
++				   struct net_device *dev, u16 gem,
++				   __be16 proto, u16 vid)
++{
++	struct net_device *vlan_dev;
++#if IS_ENABLED(CONFIG_VLAN_8021Q)
++	struct xpon_endpoint_config endpoint;
++	struct net_device *lower, *physical;
++#endif
++
++	if (!path->ingress_vlan_ifindex) {
++		vlan_dev = __vlan_find_dev_deep_rcu(dev, proto, vid);
++		return vlan_dev && netif_running(vlan_dev);
++	}
++
++#if IS_ENABLED(CONFIG_VLAN_8021Q)
++	vlan_dev = dev_get_by_index_rcu(dev_net(dev), path->ingress_vlan_ifindex);
++	if (!vlan_dev || !is_vlan_dev(vlan_dev) || !netif_running(vlan_dev) ||
++	    vlan_dev_vlan_id(vlan_dev) != vid ||
++	    vlan_dev_vlan_proto(vlan_dev) != proto)
++		return false;
++
++	lower = vlan_dev_priv(vlan_dev)->real_dev;
++	if (lower->ifindex != path->ingress_lower_ifindex ||
++	    is_vlan_dev(lower) || !netif_running(lower) ||
++	    __vlan_find_dev_deep_rcu(lower, proto, vid) != vlan_dev)
++		return false;
++
++	if (lower == dev)
++		return path->ingress_gem == U16_MAX;
++
++	if (xpon_endpoint_get_path(lower, &physical, &endpoint))
++		return false;
++
++	return physical == dev && endpoint.type == XPON_ENDPOINT_GEM &&
++	       endpoint.enabled && endpoint.wire_id == gem &&
++	       path->ingress_gem == gem;
++#else
++	return false;
++#endif
++}
++
++/* A VLAN device removes the tag after PPE RX, not before FOE learning. */
++static bool
++airoha_ppe_xpon_logical_pop_match(struct airoha_ppe *ppe,
++				  const struct airoha_ppe_vlan_path *path,
++				  struct sk_buff *skb, u16 gem,
++				  __be16 proto, u16 tci)
++{
++	struct airoha_gdm_dev *port = airoha_ppe_xpon_port(ppe->eth);
++	const u16 pbits = VLAN_PRIO_MASK | VLAN_CFI_MASK;
++	struct xpon_vlan_config config;
++	__be16 logical_proto = proto;
++	u16 logical_vid = tci & VLAN_VID_MASK;
++	bool has_vlan_rule = false;
++	bool valid = false;
++	u32 cookie = 0;
++	int i, ret = 0;
++
++	if (!port || !skb->dev || skb->dev != netdev_from_priv(port) ||
++	    proto != htons(ETH_P_8021Q))
++		return false;
++
++	/*
++	 * Map the wire VLAN through any downstream OMCI translation rule across
++	 * all PCP/DEI values before validating the logical Linux VLAN upper.
++	 */
++	spin_lock_bh(&port->xpon_service_lock);
++	for (i = 0; i < 16; i++) {
++		u16 wire_tci = (tci & ~pbits) | (i << (VLAN_PRIO_SHIFT - 1));
++		__be16 step_proto = proto;
++		u16 step_tci = wire_tci;
++
++		ret = airoha_xpon_vlan_lookup(&port->xpon_vlans, proto,
++					      wire_tci, gem, true, &config);
++		if (ret < 0)
++			break;
++		if (ret > 0) {
++			if (config.downstream.drop ||
++			    (config.downstream.new_tpid &&
++			     config.downstream.new_tpid != htons(ETH_P_8021Q))) {
++				ret = -EOPNOTSUPP;
++				break;
++			}
++			step_tci = (wire_tci & ~config.downstream.new_tci_mask) |
++				   config.downstream.new_tci;
++			step_proto = config.downstream.new_tpid ?: proto;
++		}
++		if (!i) {
++			logical_proto = step_proto;
++			logical_vid = step_tci & VLAN_VID_MASK;
++			has_vlan_rule = ret > 0;
++			cookie = ret > 0 ? config.cookie : 0;
++		} else if (step_proto != logical_proto ||
++			   (step_tci & VLAN_VID_MASK) != logical_vid ||
++			   (ret > 0) != has_vlan_rule ||
++			   (ret > 0 && config.cookie != cookie)) {
++			ret = -EOPNOTSUPP;
++			break;
++		}
++	}
++	if (ret >= 0) {
++		if (has_vlan_rule) {
++			int idx = airoha_xpon_find_cookie(&port->xpon_services,
++							  cookie);
++			valid = idx >= 0 &&
++				port->xpon_services.rules[idx].valid &&
++				port->xpon_services.rules[idx].gem_port_id == gem;
++		} else {
++			/* GEM/VID identify downstream service; PCP is TX-only. */
++			for (i = 0; i < AIROHA_XPON_MAX_SERVICES; i++) {
++				const struct airoha_xpon_service_cfg *svc =
++					&port->xpon_services.rules[i];
++
++				if (!svc->valid || svc->gem_port_id != gem ||
++				    (svc->vlan_valid && svc->vlan_id != logical_vid))
++					continue;
++
++				valid = true;
++				break;
++			}
++		}
++	}
++	spin_unlock_bh(&port->xpon_service_lock);
++
++	if (ret < 0 || !valid)
++		return false;
++
++	if (path->match_mask &&
++	    (logical_proto != path->match_tpid ||
++	     ((logical_vid ^ path->match_tci) & path->match_mask)))
++		return false;
++
++	rcu_read_lock();
++	valid = airoha_ppe_xpon_ingress_vlan_valid(path, skb->dev, gem,
++						   logical_proto, logical_vid);
++	rcu_read_unlock();
++
++	return valid;
++}
++
++/* Match the logical ingress key, but keep the hardware's original wire key. */
++static bool airoha_ppe_vlan_match(struct airoha_ppe *ppe,
++				  const struct airoha_ppe_vlan_path *path,
++				  struct sk_buff *skb, u16 gem,
++				  u16 *output, bool *keep_pcp)
++{
++	const u16 pbits = VLAN_PRIO_MASK | VLAN_CFI_MASK;
++	struct airoha_gdm_dev *port = airoha_ppe_xpon_port(ppe->eth);
++	bool preserve = true, constant = true;
++	bool from_xpon = gem != AIROHA_PPE_RX_GEM_NONE;
++	__be16 proto;
++	u16 tci, first = 0;
++	int tagged, i;
++
++	if (!airoha_ppe_vlan_affected(path))
++		return !from_xpon;
++
++	if (path->ingress_xpon != from_xpon ||
++	    (path->ingress_xpon && path->ingress_gem != U16_MAX &&
++	     path->ingress_gem != gem))
++		return false;
++
++	tagged = airoha_ppe_vlan_read(skb, &proto, &tci);
++	if (tagged < 0)
++		return false;
++
++	/* Netfilter has already popped the VLAN at its logical ingress. */
++	if (path->ingress_xpon && path->logical_vlan_pop &&
++	    !path->match_tagged) {
++		if (tagged != 1)
++			return false;
++
++		return airoha_ppe_xpon_logical_pop_match(ppe, path, skb, gem,
++							 proto, tci);
++	}
++
++	if (tagged != path->match_tagged)
++		return false;
++
++	if (!tagged)
++		return true;
++
++	if (!path->ingress_xpon)
++		return proto == path->match_tpid &&
++		       !((tci ^ path->match_tci) & path->match_mask);
++
++	if (!port)
++		return false;
++
++	spin_lock_bh(&port->xpon_service_lock);
++	/* PCP/DEI are not part of the L3 hardware key. All values must agree. */
++	for (i = 0; i < 16; i++) {
++		struct xpon_vlan_config config;
++		__be16 logical_proto = proto;
++		u16 input = (tci & ~pbits) | (i << (VLAN_PRIO_SHIFT - 1));
++		u16 logical = input;
++
++		if (airoha_xpon_vlan_lookup(&port->xpon_vlans, proto, input,
++					    gem, true, &config) > 0) {
++			const struct xpon_vlan_rule *rule = &config.downstream;
++
++			logical = (input & ~rule->new_tci_mask) | rule->new_tci;
++			logical_proto = rule->new_tpid ?: proto;
++		}
++
++		if (logical_proto != path->match_tpid ||
++		    ((logical ^ path->match_tci) & path->match_mask))
++			goto mismatch;
++
++		if (!i)
++			first = logical;
++
++		preserve &= !((logical ^ input) & pbits);
++		constant &= !((logical ^ first) & pbits);
++	}
++	spin_unlock_bh(&port->xpon_service_lock);
++
++	if (path->bridge_preserve) {
++		if (!preserve && !constant)
++			return false;
++
++		*output = first;
++		*keep_pcp = preserve;
++	}
++
++	return true;
++mismatch:
++	spin_unlock_bh(&port->xpon_service_lock);
++
++	return false;
++}
++
++static int airoha_ppe_vlan_prepare(struct airoha_ppe *ppe,
++				   struct airoha_flow_table_entry *flow,
++				   struct sk_buff *skb, u16 gem,
++				   struct airoha_foe_entry *entry)
++{
++	struct airoha_ppe_vlan_path *path = &flow->vlan_path;
++	struct airoha_eth *eth = ppe->eth;
++	struct airoha_xpon_tx_info info = {};
++	bool keep_pcp = path->bridge_preserve;
++	u16 tci = path->output_tci;
++	int ret;
++
++	if (!airoha_ppe_vlan_affected(path))
++		return gem == AIROHA_PPE_RX_GEM_NONE ? 0 : -EOPNOTSUPP;
++
++	if (READ_ONCE(eth->xpon_vlan_updating) ||
++	    !airoha_ppe_vlan_match(ppe, path, skb, gem, &tci, &keep_pcp))
++		return -EAGAIN;
++
++	if (path->egress_xpon) {
++		struct airoha_gdm_dev *port = airoha_ppe_xpon_port(eth);
++		int type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, entry->ib1);
++		u32 data;
++
++		if (!port || READ_ONCE(port->xpon_tx_stopped))
++			return -ENETDOWN;
++
++		if (type == PPE_PKT_TYPE_BRIDGE) {
++			data = entry->bridge.data;
++			info.gem_port_id = entry->bridge.l2.common.etype;
++		} else if (type >= PPE_PKT_TYPE_IPV6_ROUTE_3T) {
++			data = entry->ipv6.data;
++			info.gem_port_id = entry->ipv6.l2.etype;
++		} else {
++			data = entry->ipv4.data;
++			info.gem_port_id = entry->ipv4.l2.common.etype;
++		}
++
++		info.tcont = FIELD_GET(AIROHA_FOE_CHANNEL, data);
++		info.queue = FIELD_GET(AIROHA_FOE_QID, data);
++
++		ret = airoha_ppe_vlan_rewrite(port, path, &info, &tci,
++					      &keep_pcp);
++		if (ret)
++			return ret;
++
++		return airoha_ppe_vlan_encode(entry, path, tci, keep_pcp, &info);
++	}
++
++	return airoha_ppe_vlan_encode(entry, path, tci, keep_pcp, NULL);
++}
++
++static int airoha_ppe_xpon_get_tx_info(struct airoha_eth *eth,
++				       struct net_device *netdev,
++				       const struct airoha_flow_data *data,
++				       struct airoha_xpon_tx_info *info)
++{
++	int i;
++
++	if (data->vlan.num == 1) {
++		struct airoha_gdm_dev *port = airoha_ppe_xpon_port(eth);
++		struct xpon_vlan_rule treatment;
++		u16 tci = data->vlan.hdr[0].id |
++			FIELD_PREP(VLAN_PRIO_MASK, data->vlan.hdr[0].prio);
++		int ret;
++
++		if (port && netdev == netdev_from_priv(port)) {
++			ret = airoha_ppe_vlan_tx(port, true,
++						 data->vlan.hdr[0].proto,
++						 &tci, U16_MAX, info,
++						 &treatment);
++			if (ret)
++				return ret < 0 ? ret : 0;
++		}
++	}
++
++	for (i = data->vlan.num - 1; i >= 0; i--) {
++		const typeof(data->vlan.hdr[0]) *vlan = &data->vlan.hdr[i];
++
++		if (!airoha_eth_xpon_get_tx_info(netdev, true, vlan->id,
++						 true, vlan->prio, info))
++			return 0;
++	}
++
++	return airoha_eth_xpon_get_tx_info(netdev, false, 0, false, 0, info);
++}
++#else
++static inline bool airoha_ppe_vlan_affected(const struct airoha_ppe_vlan_path *path)
++{
++	return false;
++}
++
++static inline int airoha_ppe_vlan_path(struct airoha_eth *eth,
++				       struct flow_rule *rule,
++				       struct net_device *odev, bool bridge,
++				       struct airoha_ppe_vlan_path *path)
++{
++	memset(path, 0, sizeof(*path));
++	return 0;
++}
++
++static inline int airoha_ppe_vlan_prepare(struct airoha_ppe *ppe,
++					  struct airoha_flow_table_entry *flow,
++					  struct sk_buff *skb, u16 gem,
++					  struct airoha_foe_entry *entry)
++{
++	return gem == AIROHA_PPE_RX_GEM_NONE ? 0 : -EOPNOTSUPP;
++}
++
++static inline int airoha_ppe_xpon_get_tx_info(struct airoha_eth *eth,
++					      struct net_device *netdev,
++					      const struct airoha_flow_data *data,
++					      struct airoha_xpon_tx_info *info)
++{
++	return -EOPNOTSUPP;
++}
++#endif
++
+ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
+ 					struct airoha_foe_entry *hwe,
+ 					struct net_device *netdev, int type,
+@@ -350,10 +1112,26 @@
+ 					int l4proto, u8 dsfield)
+ {
+ 	u32 qdata = FIELD_PREP(AIROHA_FOE_SHAPER_ID, 0x7f), ports_pad, val;
+-	int wlan_etype = -EINVAL, dsa_port = airoha_get_dsa_port(&netdev);
++	int wlan_etype = -EINVAL, dsa_port;
+ 	struct airoha_foe_mac_info_common *l2;
++	struct airoha_xpon_tx_info xpon = {};
++	struct xpon_endpoint_config endpoint;
++	struct net_device *lower;
++	bool xpon_flow = false;
+ 	u8 smac_id = 0xf;
+ 
++	dsa_port = airoha_get_dsa_port(&netdev);
++
++	if (netdev && !xpon_endpoint_get_path(netdev, &lower, &endpoint)) {
++		if (endpoint.type != XPON_ENDPOINT_GEM || !endpoint.enabled)
++			return -EOPNOTSUPP;
++		netdev = lower;
++		xpon.gem_port_id = endpoint.wire_id;
++		xpon.tcont = endpoint.channel;
++		xpon.queue = endpoint.queue;
++		xpon_flow = true;
++	}
++
+ 	memset(hwe, 0, sizeof(*hwe));
+ 
+ 	val = FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE, AIROHA_FOE_STATE_BIND) |
+@@ -388,6 +1166,20 @@
+ 				return -EINVAL;
+ 
+ 			port = dev->port;
++			if (eth->soc->gpon_metadata &&
++			    airoha_is(eth, 7581, 7583) &&
++			    test_bit(AIROHA_DEV_F_XPON_MANAGED, &dev->flags) &&
++			    READ_ONCE(dev->xpon_mode) == XPON_TECH_GPON) {
++				int ret;
++
++				ret = xpon_flow ? 0 :
++					airoha_ppe_xpon_get_tx_info(eth, netdev,
++								    data, &xpon);
++				if (ret)
++					return ret;
++				xpon_flow = true;
++			}
++
+ 			if (dsa_port >= 0 || airoha_is_lan_gdm_dev(dev))
+ 				pse_port = port->id == 4 ? FE_PSE_PORT_GDM4
+ 							 : port->id;
+@@ -396,14 +1188,22 @@
+ 					       * loopback
+ 					       */
+ 
+-			/* For traffic forwarded to DSA devices select QoS
+-			 * channel according to the DSA user port index, rely
+-			 * on port id otherwise.
++			/* GPON hardware forwarding must carry the same T-CONT,
++			 * queue and NBOQ metadata as CPU-originated descriptors.
+ 			 */
+-			channel = dsa_port >= 0 ? dsa_port : port->id;
+-			channel = channel % AIROHA_NUM_QOS_CHANNELS;
+-			priority = rt_tos2priority(dsfield);
+-			priority = priority % AIROHA_NUM_QOS_QUEUES;
++			if (xpon_flow) {
++				channel = xpon.tcont;
++				priority = xpon.queue;
++			} else {
++				/* For traffic forwarded to DSA devices select
++				 * QoS channel according to the DSA user port
++				 * index, rely on port id otherwise.
++				 */
++				channel = dsa_port >= 0 ? dsa_port : port->id;
++				channel = channel % AIROHA_NUM_QOS_CHANNELS;
++				priority = rt_tos2priority(dsfield);
++				priority = priority % AIROHA_NUM_QOS_QUEUES;
++			}
+ 			qdata |= FIELD_PREP(AIROHA_FOE_CHANNEL, channel) |
+ 				 FIELD_PREP(AIROHA_FOE_QID, priority);
+ 
+@@ -413,10 +1213,13 @@
+ 			/* For downlink traffic consume SRAM memory for hw
+ 			 * forwarding descriptors queue.
+ 			 */
+-			if (airoha_is_lan_gdm_dev(dev))
++			if (!xpon_flow && airoha_is_lan_gdm_dev(dev))
+ 				val |= AIROHA_FOE_IB2_FAST_PATH;
+-			if (dsa_port >= 0)
++			if (xpon_flow)
+ 				val |= FIELD_PREP(AIROHA_FOE_IB2_NBQ,
++						  xpon.tcont);
++			else if (dsa_port >= 0)
++				val |= FIELD_PREP(AIROHA_FOE_IB2_NBQ,
+ 						  dsa_port);
+ 
+ 			smac_id = port->id;
+@@ -467,7 +1270,8 @@
+ 	}
+ 
+ 	if (data->vlan.num) {
+-		l2->vlan1 = data->vlan.hdr[0].id;
++		l2->vlan1 = data->vlan.hdr[0].id |
++			    FIELD_PREP(VLAN_PRIO_MASK, data->vlan.hdr[0].prio);
+ 		if (data->vlan.num == 2)
+ 			l2->vlan2 = data->vlan.hdr[1].id;
+ 	}
+@@ -477,6 +1281,9 @@
+ 	} else if (dsa_port >= 0) {
+ 		l2->etype = BIT(dsa_port);
+ 		l2->etype |= !data->vlan.num ? BIT(15) : 0;
++	} else if (xpon_flow) {
++		/* Reuse the FOE EtherType field as the GPON GEM port tag. */
++		l2->etype = xpon.gem_port_id;
+ 	} else if (data->pppoe.num) {
+ 		l2->etype = ETH_P_PPP_SES;
+ 	}
+@@ -907,7 +1714,7 @@
+ 
+ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 					struct sk_buff *skb,
+-					u32 hash, bool rx_wlan)
++					u32 hash, bool rx_wlan, u16 gem)
+ {
+ 	struct airoha_flow_table_entry *e;
+ 	struct airoha_foe_bridge br = {};
+@@ -918,6 +1725,9 @@
+ 
+ 	spin_lock_bh(&ppe_lock);
+ 
++	if (READ_ONCE(ppe->eth->xpon_vlan_updating))
++		goto unlock;
++
+ 	hwe = airoha_ppe_foe_get_entry_locked(ppe, hash);
+ 	if (!hwe)
+ 		goto unlock;
+@@ -940,6 +1750,8 @@
+ 		if (!airoha_ppe_foe_compare_entry(e, hwe))
+ 			continue;
+ 
++		if (airoha_ppe_vlan_prepare(ppe, e, skb, gem, &e->data))
++			continue;
+ 		airoha_ppe_foe_commit_entry(ppe, &e->data, hash, rx_wlan);
+ 		commit_done = true;
+ 		e->hash = hash;
+@@ -951,7 +1763,7 @@
+ 	airoha_ppe_foe_set_bridge_addrs(&br, eth_hdr(skb));
+ 	e = rhashtable_lookup_fast(&ppe->l2_flows, &br,
+ 				   airoha_l2_flow_table_params);
+-	if (e)
++	if (e && !airoha_ppe_vlan_prepare(ppe, e, skb, gem, &e->data))
+ 		airoha_ppe_foe_commit_subflow_entry(ppe, e, hash, rx_wlan);
+ unlock:
+ 	spin_unlock_bh(&ppe_lock);
+@@ -1095,6 +1907,7 @@
+ 					   struct flow_cls_offload *f)
+ {
+ 	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
++	struct airoha_ppe_vlan_path vlan_path = {};
+ 	struct airoha_flow_table_entry *e;
+ 	struct airoha_flow_data data = {};
+ 	struct net_device *odev = NULL;
+@@ -1184,6 +1997,7 @@
+ 
+ 			data.vlan.hdr[data.vlan.num].id = act->vlan.vid;
+ 			data.vlan.hdr[data.vlan.num].proto = act->vlan.proto;
++			data.vlan.hdr[data.vlan.num].prio = act->vlan.prio;
+ 			data.vlan.num++;
+ 			break;
+ 		case FLOW_ACTION_VLAN_POP:
+@@ -1204,6 +2018,21 @@
+ 	    !is_valid_ether_addr(data.eth.h_dest))
+ 		return -EINVAL;
+ 
++	err = airoha_ppe_vlan_path(eth, rule, odev,
++				   offload_type == PPE_PKT_TYPE_BRIDGE,
++				   &vlan_path);
++	if (err)
++		return err;
++	if (airoha_ppe_vlan_affected(&vlan_path)) {
++		data.vlan.num = vlan_path.output_tagged;
++		data.vlan.hdr[0].id = vlan_path.output_tci & VLAN_VID_MASK;
++		data.vlan.hdr[0].prio = FIELD_GET(VLAN_PRIO_MASK,
++						  vlan_path.output_tci);
++		data.vlan.hdr[0].proto = vlan_path.output_tpid;
++		if (vlan_path.egress_xpon && odev && is_vlan_dev(odev))
++			odev = vlan_dev_real_dev(odev);
++	}
++
+ 	err = airoha_ppe_foe_entry_prepare(eth, &hwe, odev, offload_type,
+ 					   &data, l4proto, dsfield);
+ 	if (err)
+@@ -1278,6 +2107,7 @@
+ 		return -ENOMEM;
+ 
+ 	e->cookie = f->cookie;
++	e->vlan_path = vlan_path;
+ 	memcpy(&e->data, &hwe, sizeof(e->data));
+ 
+ 	err = airoha_ppe_foe_flow_commit_entry(eth->ppe, e);
+@@ -1513,8 +2343,9 @@
+ 	return err;
+ }
+ 
+-void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+-			  u16 hash, bool rx_wlan)
++static void airoha_ppe_check_skb_gem(struct airoha_ppe_dev *dev,
++				     struct sk_buff *skb, u16 hash,
++				     bool rx_wlan, u16 gem)
+ {
+ 	struct airoha_ppe *ppe = dev->priv;
+ 	u32 ppe_hash_mask = airoha_ppe_get_total_num_entries(ppe) - 1;
+@@ -1529,9 +2360,22 @@
+ 		return;
+ 
+ 	ppe->foe_check_time[hash] = now;
+-	airoha_ppe_foe_insert_entry(ppe, skb, hash, rx_wlan);
++	airoha_ppe_foe_insert_entry(ppe, skb, hash, rx_wlan, gem);
+ }
+ 
++void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
++			  u16 hash, bool rx_wlan)
++{
++	airoha_ppe_check_skb_gem(dev, skb, hash, rx_wlan,
++				 AIROHA_PPE_RX_GEM_NONE);
++}
++
++void airoha_ppe_check_xpon_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
++			       u16 hash, u16 ingress_gem)
++{
++	airoha_ppe_check_skb_gem(dev, skb, hash, false, ingress_gem);
++}
++
+ void airoha_ppe_init_upd_mem(struct airoha_gdm_dev *dev, const u8 *addr)
+ {
+ 	struct airoha_gdm_port *port = dev->port;
+@@ -1699,6 +2543,59 @@
+ 	debugfs_remove(eth->ppe->debugfs_dir);
+ }
+ 
++/* Pause publication only during an OMCI update; existing flows can rebind. */
+ void airoha_ppe_xpon_vlan_update(struct airoha_eth *eth, bool begin)
+ {
++#if IS_ENABLED(CONFIG_AIROHA_XPON)
++	struct airoha_ppe *ppe = eth->ppe;
++	struct airoha_flow_table_entry *flow;
++	struct rhashtable_iter iter;
++
++	lockdep_assert_held(&flow_offload_mutex);
++	if (!ppe) {
++		WRITE_ONCE(eth->xpon_vlan_updating, begin);
++		return;
++	}
++
++	spin_lock_bh(&ppe_lock);
++	WRITE_ONCE(eth->xpon_vlan_updating, begin);
++	spin_unlock_bh(&ppe_lock);
++	if (!begin)
++		return;
++
++	rhashtable_walk_enter(&eth->flow_table, &iter);
++	rhashtable_walk_start(&iter);
++	while ((flow = rhashtable_walk_next(&iter))) {
++		if (IS_ERR(flow)) {
++			if (PTR_ERR(flow) == -EAGAIN)
++				continue;
++			break;
++		}
++		if (!airoha_ppe_vlan_affected(&flow->vlan_path))
++			continue;
++
++		spin_lock_bh(&ppe_lock);
++		if (flow->type == FLOW_TYPE_L2) {
++			struct airoha_flow_table_entry *sub;
++			struct hlist_node *n;
++
++			hlist_for_each_entry_safe(sub, n, &flow->l2_flows,
++						  l2_subflow_node)
++				airoha_ppe_foe_remove_flow(ppe, sub);
++		} else {
++			u32 hash = airoha_ppe_foe_get_entry_hash(ppe,
++								 &flow->data);
++
++			airoha_ppe_foe_remove_flow(ppe, flow);
++			memset(&flow->stats, 0, sizeof(flow->stats));
++			flow->data.ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
++			flow->data.ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE,
++						     AIROHA_FOE_STATE_BIND);
++			hlist_add_head(&flow->list, &ppe->foe_flow[hash]);
++		}
++		spin_unlock_bh(&ppe_lock);
++	}
++	rhashtable_walk_stop(&iter);
++	rhashtable_walk_exit(&iter);
++#endif
+ }

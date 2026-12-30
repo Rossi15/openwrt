@@ -1701,6 +1701,10 @@ function apply_uci_entry(entry, target_override) {
 			return xpon_failure(`apply ${spec.name}`);
 		}
 		push(applied, spec.name);
+		/* The kernel takes the vendor ID from the new serial number, so the
+		 * value read above is stale: write an explicit vendor_id again. */
+		if (spec.name == 'serial')
+			delete current['vendor-id'];
 	}
 
 	if (dev.is_ieee) {
@@ -1721,16 +1725,16 @@ function apply_uci_entry(entry, target_override) {
 	return { success: true, section: entry.name, dev_id: dev.dev_id, netdev: dev.netdev || '', applied };
 }
 
-function refresh_applied_signature(section_name, success) {
-	let entries = uci_pon_devices(true);
-	for (let entry in entries) {
-		if (section_name != null && entry.name != section_name)
-			continue;
-		let sig = config_signature(entry);
-		last_config_signatures[entry.name] = sig;
-		if (success)
-			last_applied_signatures[entry.name] = sig;
-	}
+function apply_entry(entry, target_override) {
+	/* Taken before the apply: a commit made while it runs must still differ
+	 * from the applied signature, or it would never reach the kernel. */
+	let sig = config_signature(entry);
+	let result = apply_uci_entry(entry, target_override);
+
+	last_config_signatures[entry.name] = sig;
+	if (result.success)
+		last_applied_signatures[entry.name] = sig;
+	return result;
 }
 
 function auto_apply(trigger) {
@@ -1762,12 +1766,9 @@ function auto_apply(trigger) {
 				continue;
 		}
 
-		last_config_signatures[name] = sig;
 		retry_polls_by_dev[name] = 0;
 
-		let result = apply_uci_entry(entry, null);
-		refresh_applied_signature(name, result.success);
-
+		let result = apply_entry(entry, null);
 		if (!result.success)
 			warn(`xpon.agent: automatic UCI apply failed for ${name} during ${trigger}: ` +
 			     `${result.operation}: ${result.error}\n`);
@@ -2068,9 +2069,26 @@ function fmt_kv_obj(obj) {
 	return join('\n', lines);
 }
 
+/* Hide the attribute data of every ME that is not bridge/VLAN/GEM/T-CONT. */
+function mask_mib_text(text) {
+	let safe = [ 45, 47, 84, 130, 171, 262, 266, 268, 277, 278, 281, 309, 310 ];
+	return join('\n', map(split(text || '', '\n'), (line) => {
+		let m = match(line, /^([0-9]+)( +0x.* )([0-9a-fA-F]+)$/);
+		return (m && !(+m[1] in safe)) ? `${m[1]}${m[2]}<REDACTED>` : line;
+	}));
+}
+
 function mask_diag_text(text, unmasked) {
 	if (unmasked || !text)
 		return text || '';
+	/*
+	 * OMCI PDUs carry the serial (ONU-G, also inside MIB upload) and
+	 * provisioned credentials in clear. Keep the 8-byte header of every PDU,
+	 * and the contents only of bridge, VLAN, GEM and T-CONT MEs.
+	 */
+	text = replace(text, /pdu=([0-9a-fA-F]{8}(002d|002f|0054|0082|00ab|0106|010a|010c|0115|0116|0119|0135|0136))/g, 'pdu:=$1');
+	text = replace(text, /(pdu=[0-9a-fA-F]{16})[0-9a-fA-F]+/g, '$1<REDACTED>');
+	text = replace(text, /pdu:=/g, 'pdu=');
 	text = replace(text, /(option[[:space:]]+(serial|password|reg_id|loid|loid_password|pppoe_pass|key)[[:space:]]+')[^']*'/g, "$1<REDACTED>'");
 	text = replace(text, /("(serial|password|reg_id|loid|loid_password|pppoe_pass|key)":[[:space:]]*")[^"]*"/g, '$1<REDACTED>"');
 	text = replace(text, /((serial|password|reg_id|loid|loid_password)=)[^[:space:],]+/g, '$1<REDACTED>');
@@ -2389,6 +2407,8 @@ function diag_build_report(compact, full, unmasked) {
 
 	for (let entry in ctl_cmds) {
 		let r = diag_exec_xponctl(entry[1]);
+		if (!unmasked && entry[1][1] == 'mib')
+			r.output = mask_mib_text(r.output);
 		sec(entry[0], r.output || r.error || '');
 	}
 
@@ -3055,7 +3075,6 @@ methods = {
 				if (entry) {
 					uci.set('xpon', entry.name, 'veip_slot', res.slot_hex);
 					uci.commit('xpon');
-					refresh_applied_signature(entry.name, true);
 				}
 				res.applied = true;
 			}
@@ -3108,8 +3127,7 @@ methods = {
 					return reply_error(request, xpon_failure('resolve xPON device'));
 				let entry = uci_device_entry_for_dev(dev, true) ||
 					    { name: dev.name || `xpon${dev.dev_id ?? 0}`, section: {}, target, legacy: false };
-				let res = apply_uci_entry(entry, target);
-				refresh_applied_signature(entry.name, res.success);
+				let res = apply_entry(entry, target);
 				if (!res.success)
 					return reply_error(request, res);
 				return res;
@@ -3120,8 +3138,7 @@ methods = {
 				return { success: true, applied: [], devices: [] };
 			let results = [];
 			for (let entry in entries) {
-				let res = apply_uci_entry(entry, null);
-				refresh_applied_signature(entry.name, res.success);
+				let res = apply_entry(entry, null);
 				if (!res.success)
 					return reply_error(request, res);
 				push(results, res);

@@ -154,6 +154,7 @@ extern const struct bob_thresholds airoha_lddla_default_thresholds;
  * @diag_show: chip-specific debugfs diagnostic dump (optional).
  * @tx_rearm: rearm the optical transmitter after TX_DISABLE is released.
  * @tx_timing_calibrate: calibrate chip-local T0/T1 burst timing.
+ * @set_link_state: notify the chip when operational PON traffic goes up/down.
  * @set_mode: switch the chip's active PON mode (AIROHA_PON_GPON / EPON).
  * @tx_trace: queue a chip-specific transmitter diagnostic snapshot.
  *
@@ -181,8 +182,10 @@ struct airoha_lddla_ops {
 	u16 (*tx_power_refresh)(struct airoha_lddla *lddla);
 	u16 (*rx_power_refresh)(struct airoha_lddla *lddla);
 	void (*diag_show)(struct airoha_lddla *lddla, struct seq_file *s);
+	int (*tx_enable)(struct airoha_lddla *lddla, bool enable);
 	int (*tx_rearm)(struct airoha_lddla *lddla);
 	int (*tx_timing_calibrate)(struct airoha_lddla *lddla);
+	void (*set_link_state)(struct airoha_lddla *lddla, bool up);
 	int (*set_mode)(struct airoha_lddla *lddla, int pon_mode);
 };
 
@@ -228,6 +231,9 @@ struct airoha_lddla {
 	u8 bob[AIROHA_LDDLA_BOB_MAX_SIZE];
 	size_t bob_len;
 	bool bob_valid;
+	bool ready;
+	bool tx_enabled;
+	bool tx_fault_latched;
 	enum airoha_lddla_bob_source bob_source;
 	enum airoha_lddla_bob_endian bob_source_endian;
 	u32 bob_magic;

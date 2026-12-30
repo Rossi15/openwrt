@@ -17,6 +17,7 @@
  * Locking: callers hold priv->lddla.lock.
  */
 #include <linux/delay.h>
+#include <linux/device.h>
 #include <linux/kernel.h>
 #include <linux/math64.h>
 
@@ -44,22 +45,51 @@ void en7571_7571_enable(struct en7571_priv *priv)
 }
 
 /* Pulse the Tx-fault / safe-protect reset (SAFE_PROTECT byte 1). */
-void en7571_safe_reset(struct en7571_priv *priv)
+int en7571_safe_reset(struct en7571_priv *priv)
 {
-	lddla_update8(&priv->lddla, EN7571_SAFE_PROTECT + 1, EN7571_SAFE_CIRCUIT_MASK,
-		       EN7571_SAFE_CIRCUIT_RESET);
+	return lddla_update8(&priv->lddla, EN7571_SAFE_PROTECT + 1,
+			     EN7571_SAFE_CIRCUIT_MASK,
+			     EN7571_SAFE_CIRCUIT_RESET);
 }
 
 /* Run / halt the dual-closed loop (PWR_CTRL_0 byte 1 rg_pwr_ctrl_rst_b). */
-void en7571_dcl_start(struct en7571_priv *priv)
+int en7571_dcl_start(struct en7571_priv *priv)
 {
-	lddla_update8(&priv->lddla, EN7571_PWR_CTRL_0 + 1, EN7571_DCL_RST_B_MASK,
-		       EN7571_DCL_RST_B);
+	return lddla_update8(&priv->lddla, EN7571_PWR_CTRL_0 + 1,
+			     EN7571_DCL_RST_B_MASK, EN7571_DCL_RST_B);
 }
 
-void en7571_dcl_stop(struct en7571_priv *priv)
+int en7571_dcl_stop(struct en7571_priv *priv)
 {
-	lddla_update8(&priv->lddla, EN7571_PWR_CTRL_0 + 1, EN7571_DCL_RST_B_MASK, 0);
+	return lddla_update8(&priv->lddla, EN7571_PWR_CTRL_0 + 1,
+			     EN7571_DCL_RST_B_MASK, 0);
+}
+
+int en7571_quiesce(struct en7571_priv *priv, const char *reason)
+{
+	int ret;
+
+	if (!priv->dol && priv->link_up_state) {
+		en7571_open_loop_mode(priv, false);
+		priv->link_up_state = false;
+	}
+	priv->link_up_settle = 0;
+
+	ret = en7571_dcl_stop(priv);
+	if (ret) {
+		/*
+		 * Do not report confirmed TX-off when the DCL stop fails over
+		 * I2C; latch a fault so callers keep TX gated until explicit
+		 * recovery.
+		 */
+		priv->lddla.tx_fault_latched = true;
+		dev_err(priv->lddla.dev,
+			"EN7571 quiesce failed (%s): %d\n", reason, ret);
+		return ret;
+	}
+
+	priv->lddla.tx_enabled = false;
+	return 0;
 }
 
 /* Force Pav/P1 from the cal registers (PWR_CTRL_C byte 3). */
@@ -103,21 +133,21 @@ void en7571_burst_ctrl(struct en7571_priv *priv)
 }
 
 /*
- * Link-register setup.  The generic vendor EN7571 driver only controls the
- * MPDH step here on revision 2.  Leave TGEN and burst control untouched.
+ * Link-register setup matching the vendor en7571_link_reg() sequence:
+ * on silicon rev 2, link-up freezes MPDH step sizes, clears the T0 nibble of
+ * T1DELAY for burst operation and asserts DUMMY burst-control-off.
  */
-void en7571_link_reg(struct en7571_priv *priv, bool enable)
+int en7571_link_reg(struct en7571_priv *priv, bool enable)
 {
 	if (priv->ver == 2) {
-		/*
-		 * Do not modify T1DELAY here.  GPON TGEN already programmed
-		 * the production delay and the vendor rev-2 path preserves it.
-		 */
 		en7571_mpdh_stepsize(priv, !enable);
+		en7571_t1delay_setting(priv, !enable);
+		en7571_burst_ctrl(priv);
 	} else {
 		en7571_hwkt(priv, enable);
 		en7571_t1delay_setting(priv, !enable);
 	}
+	return 0;
 }
 
 /*
@@ -134,12 +164,15 @@ void en7571_cdr(struct en7571_priv *priv, bool enable)
 
 /* --- Power-loop register init --- */
 
-void en7571_reg_init(struct en7571_priv *priv)
+int en7571_reg_init(struct en7571_priv *priv)
 {
 	u8 b[4];
+	int ret;
 
 	/* TIA default: clear the TIA gain / mux bits in TIAMUX byte 1. */
-	lddla_update8(&priv->lddla, EN7571_TIAMUX + 1, ~0xce & 0xff, 0);
+	ret = lddla_update8(&priv->lddla, EN7571_TIAMUX + 1, ~0xce & 0xff, 0);
+	if (ret)
+		return ret;
 
 	/*
 	 * The v1 EN7571 driver does not source these limiter registers from
@@ -148,79 +181,125 @@ void en7571_reg_init(struct en7571_priv *priv)
 	 * lanes.  Loading the complete flash words here can clear both limits
 	 * and clamp the live Ibias/Imod readbacks to zero.
 	 */
-	lddla_rd(&priv->lddla, EN7571_PWR_LIMITER_0, b, 4);
+	ret = lddla_rd(&priv->lddla, EN7571_PWR_LIMITER_0, b, 4);
+	if (ret)
+		return ret;
 	b[3] = (b[3] & 0xf0) | ((EN7571_DA_IBIAS_MIN >> 8) & 0x0f);
 	b[2] = EN7571_DA_IBIAS_MIN & 0xff;
-	lddla_wr(&priv->lddla, EN7571_PWR_LIMITER_0, b, 4);
+	ret = lddla_wr(&priv->lddla, EN7571_PWR_LIMITER_0, b, 4);
+	if (ret)
+		return ret;
 
-	lddla_rd(&priv->lddla, EN7571_PWR_LIMITER_2, b, 4);
+	ret = lddla_rd(&priv->lddla, EN7571_PWR_LIMITER_2, b, 4);
+	if (ret)
+		return ret;
 	b[3] = (b[3] & 0xf0) | ((EN7571_DA_IMOD_MIN >> 8) & 0x0f);
 	b[2] = EN7571_DA_IMOD_MIN & 0xff;
-	lddla_wr(&priv->lddla, EN7571_PWR_LIMITER_2, b, 4);
+	ret = lddla_wr(&priv->lddla, EN7571_PWR_LIMITER_2, b, 4);
+	if (ret)
+		return ret;
 
 	/* Imax = 0x0fff0000 in both PWR_CTRL_6 and PWR_CTRL_7. */
 	b[0] = 0; b[1] = 0; b[2] = EN7571_IMAX & 0xff; b[3] = (EN7571_IMAX >> 8) & 0x0f;
-	lddla_wr(&priv->lddla, EN7571_PWR_CTRL_6, b, 4);
-	lddla_wr(&priv->lddla, EN7571_PWR_CTRL_7, b, 4);
+	ret = lddla_wr(&priv->lddla, EN7571_PWR_CTRL_6, b, 4);
+	if (ret)
+		return ret;
+	ret = lddla_wr(&priv->lddla, EN7571_PWR_CTRL_7, b, 4);
+	if (ret)
+		return ret;
 
 	/* Initial Iav (bytes 0-1) / Imod (bytes 2-3), preserving top nibbles. */
-	lddla_rd(&priv->lddla, EN7571_PWR_CTRL_9, b, 4);
+	ret = lddla_rd(&priv->lddla, EN7571_PWR_CTRL_9, b, 4);
+	if (ret)
+		return ret;
 	b[3] = (b[3] & 0xf0) | ((EN7571_CMD_IMOD_SETTING >> 8) & 0x0f);
 	b[2] = EN7571_CMD_IMOD_SETTING & 0xff;
 	b[1] = (b[1] & 0xf0) | ((EN7571_CMD_IAV_SETTING >> 8) & 0x0f);
 	b[0] = EN7571_CMD_IAV_SETTING & 0xff;
-	lddla_wr(&priv->lddla, EN7571_PWR_CTRL_9, b, 4);
+	ret = lddla_wr(&priv->lddla, EN7571_PWR_CTRL_9, b, 4);
+	if (ret)
+		return ret;
 
 	/* step-mu select + Pav/MPDH step sizes 0-2 (preserve masked bits). */
-	lddla_rd(&priv->lddla, EN7571_PWR_CTRL_3, b, 4);
+	ret = lddla_rd(&priv->lddla, EN7571_PWR_CTRL_3, b, 4);
+	if (ret)
+		return ret;
 	b[0] = (b[0] & EN7571_STEPMU_SEL_MASK) | EN7571_STEPMU_SEL;
 	b[3] = (b[3] & EN7571_STEPSIZE_MASK) | EN7571_STEPSIZE2;
 	b[2] = (b[2] & EN7571_STEPSIZE_MASK) | EN7571_STEPSIZE1;
 	b[1] = (b[1] & EN7571_STEPSIZE_MASK) | EN7571_STEPSIZE0;
-	lddla_wr(&priv->lddla, EN7571_PWR_CTRL_3, b, 4);
+	ret = lddla_wr(&priv->lddla, EN7571_PWR_CTRL_3, b, 4);
+	if (ret)
+		return ret;
 
 	/* step sizes 3-5 (byte 3 untouched). */
-	lddla_rd(&priv->lddla, EN7571_PWR_CTRL_4, b, 4);
+	ret = lddla_rd(&priv->lddla, EN7571_PWR_CTRL_4, b, 4);
+	if (ret)
+		return ret;
 	b[2] = (b[2] & EN7571_STEPSIZE_MASK) | EN7571_STEPSIZE5;
 	b[1] = (b[1] & EN7571_STEPSIZE_MASK) | EN7571_STEPSIZE4;
 	b[0] = (b[0] & EN7571_STEPSIZE_MASK) | EN7571_STEPSIZE3;
-	lddla_wr(&priv->lddla, EN7571_PWR_CTRL_4, b, 4);
+	ret = lddla_wr(&priv->lddla, EN7571_PWR_CTRL_4, b, 4);
+	if (ret)
+		return ret;
 
 	/* Iav/Imod variation + MPDH updatePd (byte 2 untouched). */
-	lddla_rd(&priv->lddla, EN7571_PWR_CTRL_8, b, 4);
+	ret = lddla_rd(&priv->lddla, EN7571_PWR_CTRL_8, b, 4);
+	if (ret)
+		return ret;
 	b[3] = (b[3] & EN7571_MPDH_UPDATEPD_MASK) | EN7571_MPDH_UPDATEPD;
 	b[1] = EN7571_DELTA_IMOD_MAX;
 	b[0] = EN7571_DELTA_IAV_MAX;
-	lddla_wr(&priv->lddla, EN7571_PWR_CTRL_8, b, 4);
+	ret = lddla_wr(&priv->lddla, EN7571_PWR_CTRL_8, b, 4);
+	if (ret)
+		return ret;
 
 	/* Force-mode loop (auto-lock is not used). */
 	en7571_force_mode(priv);
 
 	/* Phase-1 timer (bytes 0-1, preserve top 6 bits of byte 1). */
-	lddla_rd(&priv->lddla, EN7571_PWR_CTRL_5, b, 4);
+	ret = lddla_rd(&priv->lddla, EN7571_PWR_CTRL_5, b, 4);
+	if (ret)
+		return ret;
 	b[1] = (b[1] & 0xfc) | ((EN7571_TIMER_PHZ1_NUM >> 8) & 0x03);
 	b[0] = EN7571_TIMER_PHZ1_NUM & 0xff;
-	lddla_wr(&priv->lddla, EN7571_PWR_CTRL_5, b, 4);
+	ret = lddla_wr(&priv->lddla, EN7571_PWR_CTRL_5, b, 4);
+	if (ret)
+		return ret;
 
 	/* MPDH P1 step size (byte 3) and MPDx average shift (byte 0). */
-	lddla_update8(&priv->lddla, EN7571_PWR_CTRL_1 + 3, EN7571_P1_STEPSIZE_MASK,
-		       EN7571_P1_STEPSIZE);
-	lddla_update8(&priv->lddla, EN7571_PWR_CTRL_1, EN7571_MPDX_SHTBIT_MASK,
-		       EN7571_MPDX_SHTBIT);
+	ret = lddla_update8(&priv->lddla, EN7571_PWR_CTRL_1 + 3,
+			    EN7571_P1_STEPSIZE_MASK, EN7571_P1_STEPSIZE);
+	if (ret)
+		return ret;
+	ret = lddla_update8(&priv->lddla, EN7571_PWR_CTRL_1,
+			    EN7571_MPDX_SHTBIT_MASK, EN7571_MPDX_SHTBIT);
+	if (ret)
+		return ret;
 
 	/* PWRADC averaging (byte 3). */
-	lddla_update8(&priv->lddla, EN7571_PWR_CTRL_E + 3, EN7571_PAVG_SHTBIT_MASK,
-		       EN7571_PAVG_SHTBIT_64);
+	ret = lddla_update8(&priv->lddla, EN7571_PWR_CTRL_E + 3,
+			    EN7571_PAVG_SHTBIT_MASK, EN7571_PAVG_SHTBIT_64);
+	if (ret)
+		return ret;
 
 	/* Adjustment intervals: P1 (byte 3) and Pav (byte 2) = 0. */
-	lddla_wr8(&priv->lddla, EN7571_PWR_CTRL_B + 3, 0);
-	lddla_wr8(&priv->lddla, EN7571_PWR_CTRL_B + 2, 0);
+	ret = lddla_wr8(&priv->lddla, EN7571_PWR_CTRL_B + 3, 0);
+	if (ret)
+		return ret;
+	ret = lddla_wr8(&priv->lddla, EN7571_PWR_CTRL_B + 2, 0);
+	if (ret)
+		return ret;
 
 	/* Disable temperature-compensation scale (PWR_CTRL_A byte 2). */
-	lddla_update8(&priv->lddla, EN7571_PWR_CTRL_A + 2, EN7571_IMOD_IAVSCALE_MASK, 0);
+	ret = lddla_update8(&priv->lddla, EN7571_PWR_CTRL_A + 2,
+			    EN7571_IMOD_IAVSCALE_MASK, 0);
+	if (ret)
+		return ret;
 
 	/* Clear the HW KT Imod-adjust select (PWR_CTRL_2 byte 0). */
-	lddla_update8(&priv->lddla, EN7571_PWR_CTRL_2, EN7571_IMOD_ADJ_SEL_MASK, 0);
+	return lddla_update8(&priv->lddla, EN7571_PWR_CTRL_2,
+			     EN7571_IMOD_ADJ_SEL_MASK, 0);
 }
 
 /* --- Load calibrated set-points from flash --- */
@@ -292,13 +371,14 @@ void en7571_load_tx_cal_data(struct en7571_priv *priv)
 u32 en7571_info(struct en7571_priv *priv, u8 select)
 {
 	/*
-	 * The live "NOW" readbacks momentarily freeze the closed loop by
-	 * zeroing the Iav/Imod variation in PWR_CTRL_8 bytes 0-1, take the
-	 * sample, then restore the variation limits.
+	 * Match the vendor en7571_info(): only freeze PWR_CTRL_8 bytes 0-1
+	 * when transmitting a continuous calibration pattern. Freezing the
+	 * variation limits during live PON bursts perturbs the closed loop.
 	 */
 	static const u8 freeze[2] = { 0, 0 };
 	static const u8 thaw[2] = { EN7571_DELTA_IAV_MAX, EN7571_DELTA_IMOD_MAX };
 	u8 b[4] = { 0 };
+	u8 b2[4] = { 0 };
 
 	switch (select) {
 	case EN7571_SELECT_PAV_CAL:
@@ -310,23 +390,35 @@ u32 en7571_info(struct en7571_priv *priv, u8 select)
 		priv->p1_cal = (b[2] | (b[3] << 8)) & 0x3ff;
 		return priv->p1_cal;
 	case EN7571_SELECT_IAV_NOW:
-		lddla_wr(&priv->lddla, EN7571_PWR_CTRL_8, freeze, 2);
+		if (priv->pattern_enabled)
+			lddla_wr(&priv->lddla, EN7571_PWR_CTRL_8, freeze, 2);
 		lddla_rd(&priv->lddla, EN7571_RO_PWR_CTRL_3, b, 4);
-		lddla_wr(&priv->lddla, EN7571_PWR_CTRL_8, thaw, 2);
+		if (priv->pattern_enabled)
+			lddla_wr(&priv->lddla, EN7571_PWR_CTRL_8, thaw, 2);
 		priv->iav_now = (b[0] | (b[1] << 8)) & 0xfff;
 		return priv->iav_now;
 	case EN7571_SELECT_IBIAS_NOW:
-		lddla_wr(&priv->lddla, EN7571_PWR_CTRL_8, freeze, 2);
+		if (priv->pattern_enabled)
+			lddla_wr(&priv->lddla, EN7571_PWR_CTRL_8, freeze, 2);
 		lddla_rd(&priv->lddla, EN7571_P0_PWR_CTRL_CS3, b, 4);
-		lddla_wr(&priv->lddla, EN7571_PWR_CTRL_8, thaw, 2);
+		if (priv->pattern_enabled)
+			lddla_wr(&priv->lddla, EN7571_PWR_CTRL_8, thaw, 2);
 		priv->ibias_now = (b[2] | (b[3] << 8)) & 0xfff;
 		return priv->ibias_now;
 	case EN7571_SELECT_IMOD_NOW:
-		lddla_wr(&priv->lddla, EN7571_PWR_CTRL_8, freeze, 2);
+		if (priv->pattern_enabled)
+			lddla_wr(&priv->lddla, EN7571_PWR_CTRL_8, freeze, 2);
 		lddla_rd(&priv->lddla, EN7571_P1_PWR_CTRL_CS3, b, 4);
-		lddla_wr(&priv->lddla, EN7571_PWR_CTRL_8, thaw, 2);
+		if (priv->pattern_enabled)
+			lddla_wr(&priv->lddla, EN7571_PWR_CTRL_8, thaw, 2);
 		priv->imod_now = (b[2] | (b[3] << 8)) & 0xfff;
 		return priv->imod_now;
+	case EN7571_SELECT_PAV_NOW:
+		lddla_rd(&priv->lddla, EN7571_RO_PWR_CTRL_0, b, 4);
+		lddla_rd(&priv->lddla, EN7571_RO_PWR_CTRL_0, b2, 4);
+		if (b[1] != b2[1])
+			lddla_rd(&priv->lddla, EN7571_RO_PWR_CTRL_0, b2, 4);
+		return (b2[0] | (b2[1] << 8)) & 0xfff;
 	case EN7571_SELECT_P1_NOW:
 		lddla_rd(&priv->lddla, EN7571_RO_PWR_CTRL_0, b, 4);
 		return (b[2] | (b[3] << 8)) & 0x3ff;
@@ -337,6 +429,24 @@ u32 en7571_info(struct en7571_priv *priv, u8 select)
 
 /* --- Burst timing generation --- */
 
+/*
+ * Resolve the T0/T1 burst delay byte: prefer a board-specific fixed value in
+ * flash 0x00c[7:0] (when != 0xff), else select the profile/mode default.
+ */
+u8 en7571_default_t0t1_delay(struct en7571_priv *priv)
+{
+	u32 t0ct1c = lddla_flash_read(&priv->lddla, EN7571_FL_T0CT1C);
+
+	if ((t0ct1c & 0xff) != 0xff)
+		return t0ct1c & 0xff;
+
+	if (priv->lddla.pon_mode == EN7571_PON_GPON &&
+	    priv->lddla.bob_profile != AIROHA_LDDLA_BOB_PROFILE_XPON)
+		return EN7571_T1_T0_DELAY_GPON;
+
+	return EN7571_T1_T0_DELAY_EPON;
+}
+
 /* Program the per-mode T0/T1 burst delay (T1DELAY byte 0). */
 void en7571_set_t0t1_delay(struct en7571_priv *priv, u8 delay)
 {
@@ -344,15 +454,13 @@ void en7571_set_t0t1_delay(struct en7571_priv *priv, u8 delay)
 }
 
 /*
- * Link-state T1 delay: enable loads the per-mode burst delay; disable clears
- * the T0 delay nibble back to normal (keeping the T1 nibble).
+ * Link-state T1 delay: enable loads the per-mode (or fixed flash) burst delay;
+ * disable clears the T0 delay nibble back to normal (keeping the T1 nibble).
  */
 void en7571_t1delay_setting(struct en7571_priv *priv, bool enable)
 {
 	if (enable)
-		en7571_set_t0t1_delay(priv,
-				      priv->lddla.pon_mode == EN7571_PON_GPON ?
-				      EN7571_T1_T0_DELAY_GPON : EN7571_T1_T0_DELAY_EPON);
+		en7571_set_t0t1_delay(priv, en7571_default_t0t1_delay(priv));
 	else
 		lddla_update8(&priv->lddla, EN7571_T1DELAY, EN7571_T1_DELAY_MASK,
 			       EN7571_T1_DELAY_NORMAL);
@@ -406,12 +514,11 @@ int en7571_tgen_calibrate(struct en7571_priv *priv)
 	u8 delay;
 	int i, ret;
 
-	if (priv->lddla.pon_mode == EN7571_PON_GPON)
-		delay = EN7571_T1_T0_DELAY_GPON;
-	else if (priv->lddla.pon_mode == EN7571_PON_EPON)
-		delay = EN7571_T1_T0_DELAY_EPON;
-	else
+	if (priv->lddla.pon_mode != EN7571_PON_GPON &&
+	    priv->lddla.pon_mode != EN7571_PON_EPON)
 		return -ENODATA;
+
+	delay = en7571_default_t0t1_delay(priv);
 
 	/*
 	 * The digital PHY has already selected PRBS23 and TX lock-to-reference
@@ -630,10 +737,10 @@ void en7571_apd_control(struct en7571_priv *priv)
 }
 
 /* Clear the rogue-ONU latch (ROGUE_ONU_DET_CTRL+1 byte 0). */
-void en7571_rogue_clear(struct en7571_priv *priv)
+int en7571_rogue_clear(struct en7571_priv *priv)
 {
-	lddla_update8(&priv->lddla, EN7571_ROGUE_ONU_DET_CTRL + 1, EN7571_ROGUE_ONU_MASK,
-		       EN7571_ROGUE_ONU_CLEAR);
+	return lddla_update8(&priv->lddla, EN7571_ROGUE_ONU_DET_CTRL + 1,
+			     EN7571_ROGUE_ONU_MASK, EN7571_ROGUE_ONU_CLEAR);
 }
 
 /* Compare cached Tx-power / bias DDMI words against the alarm thresholds. */
@@ -641,11 +748,34 @@ void en7571_tx_alarms(struct en7571_priv *priv)
 {
 	u16 p = priv->lddla.ddmi_tx_power;
 	u16 b = priv->lddla.ddmi_current;
+	bool high_pwr = p > EN7571_TX_PWR_HIGH_THLD;
+	bool high_bias = b > EN7571_TX_BIAS_HIGH_THLD;
 
 	en7571_alarm_set(priv, AIROHA_ALARM_TX_LOW_POWER, p < EN7571_TX_PWR_LOW_THLD);
-	en7571_alarm_set(priv, AIROHA_ALARM_TX_HIGH_POWER, p > EN7571_TX_PWR_HIGH_THLD);
+	en7571_alarm_set(priv, AIROHA_ALARM_TX_HIGH_POWER, high_pwr);
 	en7571_alarm_set(priv, AIROHA_ALARM_TX_LOW_BIAS, b < EN7571_TX_BIAS_LOW_THLD);
-	en7571_alarm_set(priv, AIROHA_ALARM_TX_HIGH_BIAS, b > EN7571_TX_BIAS_HIGH_THLD);
+	en7571_alarm_set(priv, AIROHA_ALARM_TX_HIGH_BIAS, high_bias);
+
+	/*
+	 * Accrue over-power / over-bias streaks unconditionally so the
+	 * front-end fault latch stays synchronized with consumer telemetry
+	 * kill paths even if tx_enabled drifted out of sync.
+	 */
+	priv->tx_high_power_streak = high_pwr ?
+		min_t(u32, priv->tx_high_power_streak + 1, 2) : 0;
+	priv->tx_high_bias_streak = high_bias ?
+		min_t(u32, priv->tx_high_bias_streak + 1, 2) : 0;
+
+	if (!priv->lddla.tx_fault_latched &&
+	    (priv->tx_high_power_streak >= 2 ||
+	     priv->tx_high_bias_streak >= 2)) {
+		dev_crit(priv->lddla.dev,
+			 "EN7571 latching TX off: high_pwr_streak=%u high_bias_streak=%u\n",
+			 priv->tx_high_power_streak,
+			 priv->tx_high_bias_streak);
+		priv->lddla.tx_fault_latched = true;
+		en7571_quiesce(priv, "optical-alarm");
+	}
 }
 
 /* ------------------------------------------------------------------ */

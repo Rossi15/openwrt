@@ -1381,27 +1381,56 @@ static void omci_mib_detect_veip_from_obj(struct xpon_omci_ctx *ctx,
 	omci_mib_sync_veip_slot(ctx);
 }
 
+static void omci_mib_apply_tcont(struct xpon_omci_ctx *ctx,
+				 struct omci_me_obj *obj, bool removed,
+				 bool rebind_gems)
+{
+	struct xpon_device *xpon = ctx->xpon;
+	struct omci_me_obj *gem_obj;
+	__be16 raw_alloc = 0;
+	unsigned long idx;
+	u16 alloc_id;
+	u8 policy = 0;
+
+	if (omci_mib_read_attr(obj, 0, &raw_alloc, 2) != 2)
+		return;
+	omci_mib_read_attr(obj, 2, &policy, 1);
+	alloc_id = be16_to_cpu(raw_alloc);
+	if (alloc_id == 0xffff || alloc_id == 0x00ff)
+		return;
+
+	xpon_tcont_set(xpon, alloc_id, obj->entity_id, policy, !removed);
+
+	if (!rebind_gems)
+		return;
+
+	/*
+	 * OLTs may create GEM Port Network CTP (ME 268) before programming
+	 * T-CONT (ME 262) alloc_id. Re-apply any GEM CTP pointing to this
+	 * T-CONT so its hardware and software tcont_alloc_id stays bound.
+	 */
+	xa_for_each(&ctx->mib, idx, gem_obj) {
+		__be16 raw_tcont_ptr = 0;
+
+		if (gem_obj->class_id != OMCI_ME_GEM_PORT_CTP)
+			continue;
+		if (omci_mib_read_attr(gem_obj, 1, &raw_tcont_ptr, 2) != 2)
+			continue;
+		if (be16_to_cpu(raw_tcont_ptr) == obj->entity_id)
+			omci_mib_apply_gem_ctp(ctx, gem_obj, false);
+	}
+}
+
 void omci_mib_apply_provisioning(struct xpon_omci_ctx *ctx,
 				 struct omci_me_obj *obj, bool removed)
 {
 	struct xpon_device *xpon = ctx->xpon;
 
 	switch (obj->class_id) {
-	case OMCI_ME_TCONT: {
-		__be16 raw_alloc = 0;
-		u16 alloc_id;
-		u8 policy = 0;
-
-		if (omci_mib_read_attr(obj, 0, &raw_alloc, 2) != 2)
-			return;
-		omci_mib_read_attr(obj, 2, &policy, 1);
-		alloc_id = be16_to_cpu(raw_alloc);
-		if (alloc_id == 0xffff || alloc_id == 0x00ff)
-			return;
-		xpon_tcont_set(xpon, alloc_id, obj->entity_id, policy, !removed);
+	case OMCI_ME_TCONT:
+		omci_mib_apply_tcont(ctx, obj, removed, true);
 		omci_mib_reconcile_services(ctx);
 		break;
-	}
 
 	case OMCI_ME_GEM_PORT_CTP:
 		omci_mib_apply_gem_ctp(ctx, obj, removed);
@@ -2229,8 +2258,13 @@ void omci_mib_refresh_identity(struct xpon_omci_ctx *ctx)
 
 	obj = omci_mib_find(ctx, OMCI_ME_ONU2_G, 0);
 	if (obj) {
-		omci_mib_write_attr(obj, 0, id.equipment_id,
-				    strnlen(id.equipment_id, XPON_EQUIP_ID_LEN));
+		u8 equip[XPON_EQUIP_ID_LEN];
+
+		/* Space-padded, as stock ONUs send it: Nokia OLTs compare all 20 bytes */
+		memset(equip, ' ', sizeof(equip));
+		memcpy(equip, id.equipment_id,
+		       strnlen(id.equipment_id, sizeof(equip)));
+		omci_mib_write_attr(obj, 0, equip, sizeof(equip));
 		omci_mib_write_attr(obj, 1, &omcc_ver, 1);
 	}
 
@@ -2253,17 +2287,13 @@ void omci_mib_refresh_identity(struct xpon_omci_ctx *ctx)
 
 void omci_mib_sync_ctc_extension(struct xpon_omci_ctx *ctx)
 {
-	static const u16 ctc_classes[] = {
-		OMCI_ME_CTC_OLT_LOCATION,
-		OMCI_ME_CTC_ONU_CAPABILITY,
-		OMCI_ME_CTC_LOID_AUTH,
-	};
+	const struct omci_me_class_desc *desc;
 	struct xpon_device *xpon = ctx->xpon;
 	struct xpon_identity id;
 	struct omci_me_obj *obj;
 	bool enable;
 	u8 onu_type, u8v;
-	size_t i;
+	unsigned long idx;
 
 	mutex_lock(&xpon->cfg_lock);
 	enable = xpon->cfg.ctc_extension;
@@ -2301,14 +2331,16 @@ void omci_mib_sync_ctc_extension(struct xpon_omci_ctx *ctx)
 			omci_mib_write_attr(obj, 3, &u8v, 1);
 		}
 	} else {
-		for (i = 0; i < ARRAY_SIZE(ctc_classes); i++) {
-			obj = xa_erase(&ctx->mib,
-				       omci_mib_key(ctc_classes[i], 0));
-			if (obj) {
-				kfree(obj);
-				if (ctx->mib_objects)
-					ctx->mib_objects--;
-			}
+		/* also what the OLT created, or the upload still lists it */
+		xa_for_each(&ctx->mib, idx, obj) {
+			desc = omci_find_class_profile(ctx->profile_effective,
+						       obj->class_id);
+			if (!desc || !(desc->flags & OMCI_ME_F_CTC))
+				continue;
+			xa_erase(&ctx->mib, idx);
+			kfree(obj);
+			if (ctx->mib_objects)
+				ctx->mib_objects--;
 		}
 	}
 }
@@ -2417,11 +2449,15 @@ int xpon_omci_mib_set(struct xpon_device *xpon, u16 class_id, u16 entity_id,
 			mutex_unlock(&ctx->lock);
 			return -ENOMEM;
 		}
+		obj->origin = OMCI_ME_ORIGIN_LOCAL;
 	}
 	omci_mib_apply_attrs(ctx, obj, attr_mask, data, len, false);
-	ctx->mib_sync = (ctx->mib_sync + 1) & 0xff;
-	if (!ctx->mib_sync)
-		ctx->mib_sync = 1;
+	/*
+	 * Per ITU-T G.988, mib_data_sync tracks only OLT-originated mutating
+	 * OMCI requests. Incrementing it on local userspace writes would
+	 * desynchronize the ONU from the OLT and force a MIB Reset on the
+	 * next audit or reconnect.
+	 */
 	mutex_unlock(&ctx->lock);
 	xpon_queue_event(xpon, XPON_EVENT_OMCI);
 	return 0;
@@ -2448,6 +2484,10 @@ void omci_mib_replay_provisioning(struct xpon_omci_ctx *ctx)
 	struct omci_me_obj *obj;
 	unsigned long idx;
 
+	xa_for_each(&ctx->mib, idx, obj) {
+		if (obj->class_id == OMCI_ME_TCONT)
+			omci_mib_apply_tcont(ctx, obj, false, false);
+	}
 	xa_for_each(&ctx->mib, idx, obj) {
 		if (obj->class_id == OMCI_ME_GEM_PORT_CTP)
 			omci_mib_apply_gem_ctp(ctx, obj, false);
@@ -2480,28 +2520,52 @@ void xpon_omci_mib_reset(struct xpon_device *xpon)
 	xpon_queue_event(xpon, XPON_EVENT_OMCI);
 }
 
-ssize_t xpon_omci_mib_dump_text(struct xpon_device *xpon, char *buf, size_t len)
+/*
+ * Render the full MIB index (one line per instance) or, when rules is true,
+ * the raw Extended VLAN rule rows (ME 171). Returns a kvmalloc'd buffer that
+ * the caller frees with kvfree(), since provisioned lines outgrow PAGE_SIZE.
+ */
+char *xpon_omci_mib_dump_text(struct xpon_device *xpon, bool rules,
+			      size_t *len)
 {
 	struct xpon_omci_ctx *ctx = xpon->omci;
 	struct omci_me_obj *obj;
 	unsigned long idx;
-	ssize_t pos = 0;
+	size_t size = 0, pos = 0;
+	char *buf;
+	u8 i;
 
+	*len = 0;
 	if (!ctx)
-		return 0;
+		return NULL;
 
 	mutex_lock(&ctx->lock);
+	xa_for_each(&ctx->mib, idx, obj)
+		size += rules ? obj->ext_vlan_count * 64 : 128;
+	buf = kvmalloc(size + 1, GFP_KERNEL);
+	if (!buf) {
+		mutex_unlock(&ctx->lock);
+		return NULL;
+	}
 	xa_for_each(&ctx->mib, idx, obj) {
-		const struct omci_me_class_desc *desc =
-			omci_find_class_profile(ctx->profile_effective, obj->class_id);
+		const struct omci_me_class_desc *desc;
 
-		if (pos >= len - 64)
-			break;
-		pos += scnprintf(buf + pos, len - pos,
-				 "class=%u(%s) entity=0x%04x mask=0x%04x\n",
+		if (rules) {
+			for (i = 0; i < obj->ext_vlan_count; i++)
+				pos += scnprintf(buf + pos, size + 1 - pos,
+						 "entity=0x%04x rule=%16phN\n",
+						 obj->entity_id,
+						 obj->ext_vlan_rules[i]);
+			continue;
+		}
+		desc = omci_find_class_profile(ctx->profile_effective,
+					       obj->class_id);
+		pos += scnprintf(buf + pos, size + 1 - pos,
+				 "class=%u(%s) entity=0x%04x mask=0x%04x origin=%u\n",
 				 obj->class_id, desc ? desc->name : "vendor",
-				 obj->entity_id, obj->present_mask);
+				 obj->entity_id, obj->present_mask, obj->origin);
 	}
 	mutex_unlock(&ctx->lock);
-	return pos;
+	*len = pos;
+	return buf;
 }
